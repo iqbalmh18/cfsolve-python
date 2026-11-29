@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "cfsolve-python"
-version = "0.1.0"
+version = "0.1.1"
 description = "Python bindings for cfsolve-python, solving Cloudflare Turnstile and challenge pages natively via a Rust execution engine."
 readme = "README.md"
 license = "MIT"
