@@ -88,13 +88,12 @@ Use `solve()` when you are not sure whether a URL shows a Turnstile widget or a 
 
 ```python
 import asyncio
-from pathlib import Path
 
-from cfsolve import Browser, CfSolveError
+from cfsolve import Browser, CfSolveError, Profile
 
 
 async def main() -> None:
-    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+    browser = Browser.impersonate(Profile.CHROME_149_LINUX)  # or Profile.SAFARI_26_IOS / "chrome-149-linux"
 
     try:
         outcome = await browser.solve("https://example.com/")
@@ -117,13 +116,12 @@ If you already know the `sitekey` (and optional `action` / `cdata`), you can sol
 
 ```python
 import asyncio
-from pathlib import Path
 
-from cfsolve import Browser, Widget
+from cfsolve import Browser, Profile, Widget
 
 
 async def main() -> None:
-    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+    browser = Browser.impersonate(Profile.CHROME_149_LINUX)
 
     token = await browser.solve_turnstile(
         "https://example.com/login",
@@ -142,13 +140,12 @@ You can also use `page_source="navigate"` (default) to let `cfsolve` fetch the p
 
 ```python
 import asyncio
-from pathlib import Path
 
-from cfsolve import Browser, FetchedPage
+from cfsolve import Browser, FetchedPage, Profile
 
 
 async def main() -> None:
-    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+    browser = Browser.impersonate(Profile.SAFARI_26_IOS)
 
     # Option A: let cfsolve fetch and clear the URL
     clearance = await browser.clear("https://example.com/")
@@ -234,7 +231,8 @@ async def fetch_with_clearance(url: str) -> tuple[str, dict[str, str]]:
 
 | Method | Description | Return Type |
 | --- | --- | --- |
-| `Browser.read(path)` | Load a browser profile from a JSON file (`str \| PathLike[str]`). | `Browser` |
+| `Browser.impersonate(profile=Profile.SAFARI_26_IOS)` | Load a bundled browser profile (`Profile.SAFARI_26_IOS`, `Profile.CHROME_149_LINUX`, or string name). | `Browser` |
+| `Browser.read(path)` | Load a custom browser profile from a JSON file (`str \| PathLike[str]`). | `Browser` |
 | `Browser.from_json(fingerprint, answers=None, challenge_page_answers=None)` | Load a browser profile from JSON strings or dicts. | `Browser` |
 | `browser.solve(url, options=None)` | Solve either a Turnstile widget or a challenge page. | `Future[Outcome]` |
 | `browser.solve_turnstile(url, page_source="navigate", html=None, referrer_policy=None, widget=None, options=None)` | Solve a Turnstile widget (`page_source`: `"navigate"`, `"html"`, or `"blank"`). | `Future[str]` |
@@ -252,6 +250,7 @@ async def fetch_with_clearance(url: str) -> tuple[str, dict[str, str]]:
 | `Clearance` | `.clearance`, `.cookies` (`list[Cookie]`), `.page` (`PageDocument`), `.cookie_dict()`. |
 | `Cookie` | `.name`, `.value`, `.domain`, `.path`, `.http_only`, `.secure`, `.same_site`, `.max_age`, `.expires_epoch_s`. |
 | `PageDocument` | `.url`, `.status`, `.html`. |
+| `Profile` | `str` enum of bundled profiles: `Profile.SAFARI_26_IOS` (`"safari-26-ios"`), `Profile.CHROME_149_LINUX` (`"chrome-149-linux"`). |
 | `SinkProtocol` | `typing.Protocol` with `artifact(name: str, contents: bytes) -> None` and `progress(message: str) -> None`. |
 
 ### Exceptions

@@ -15,12 +15,11 @@ uv add cfsolve-python
 
 ```python
 import asyncio
-from pathlib import Path
-from cfsolve import Browser
+from cfsolve import Browser, Profile
 
 
 async def main() -> None:
-    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+    browser = Browser.impersonate(Profile.CHROME_149_LINUX)  # or Profile.SAFARI_26_IOS
     outcome = await browser.solve("https://example.com/")
     print(outcome.kind, outcome.token or outcome.clearance)
 
