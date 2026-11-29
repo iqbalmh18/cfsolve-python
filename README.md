@@ -1,5 +1,12 @@
 # cfsolve-python
 
+[![PyPI](https://img.shields.io/pypi/v/cfsolve-python)](https://pypi.org/project/cfsolve-python/)
+[![Python Versions](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue)](https://pypi.org/project/cfsolve-python/)
+[![Platform](https://img.shields.io/badge/platform-linux%20x86__64-lightgrey)](https://pypi.org/project/cfsolve-python/)
+[![CI](https://github.com/iqbalmh18/cfsolve-python/actions/workflows/ci.yml/badge.svg)](https://github.com/iqbalmh18/cfsolve-python/actions/workflows/ci.yml)
+[![Release](https://github.com/iqbalmh18/cfsolve-python/actions/workflows/release.yml/badge.svg)](https://github.com/iqbalmh18/cfsolve-python/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 > Independent fork of [chris124567/cfsolve](https://github.com/chris124567/cfsolve) by **Christopher Tarry** (MIT License, `Copyright (c) 2026 Christopher Tarry`), maintained at [iqbalmh18/cfsolve-python](https://github.com/iqbalmh18/cfsolve-python). See [`LICENSE`](LICENSE).
 
 Cloudflare Turnstile widgets and interstitial challenge pages normally require running JavaScript inside a real browser. `cfsolve-python` solves these challenges directly in Python using `asyncio` by emulating a browser profile (TLS/HTTP2 fingerprint and recorded browser probe answers), without launching Chromium or Playwright.
