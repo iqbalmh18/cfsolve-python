@@ -43,27 +43,12 @@ impl PyBrowser {
         answers: Option<&Bound<'_, PyAny>>,
         challenge_page_answers: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let fp_text = to_json_string(py, fingerprint)
-            .map_err(|err| ConfigError::new_err(format!("invalid fingerprint json: {err}")))?;
-        let fp_value: serde_json::Value = serde_json::from_str(&fp_text)
-            .map_err(|err| ConfigError::new_err(format!("invalid fingerprint json: {err}")))?;
-        let ans = answers
-            .map(|value| -> PyResult<cfsolve::Answers> {
-                let text = to_json_string(py, value)
-                    .map_err(|err| ConfigError::new_err(format!("invalid answers json: {err}")))?;
-                serde_json::from_str(&text)
-                    .map_err(|err| ConfigError::new_err(format!("invalid answers json: {err}")))
-            })
+        let fp_value: serde_json::Value = parse_json(py, fingerprint, "fingerprint")?;
+        let ans: Option<cfsolve::Answers> = answers
+            .map(|value| parse_json(py, value, "answers"))
             .transpose()?;
-        let cp_ans = challenge_page_answers
-            .map(|value| -> PyResult<cfsolve::Answers> {
-                let text = to_json_string(py, value).map_err(|err| {
-                    ConfigError::new_err(format!("invalid challenge_page_answers json: {err}"))
-                })?;
-                serde_json::from_str(&text).map_err(|err| {
-                    ConfigError::new_err(format!("invalid challenge_page_answers json: {err}"))
-                })
-            })
+        let cp_ans: Option<cfsolve::Answers> = challenge_page_answers
+            .map(|value| parse_json(py, value, "challenge_page_answers"))
             .transpose()?;
         let browser = py
             .detach(|| cfsolve::Browser::try_new(fp_value, ans, cp_ans))
@@ -144,4 +129,15 @@ impl PyBrowser {
             |py, outcome| Py::new(py, to_py_outcome(outcome)).map(Py::into_any),
         )
     }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    label: &str,
+) -> PyResult<T> {
+    let text = to_json_string(py, value)
+        .map_err(|err| ConfigError::new_err(format!("invalid {label} json: {err}")))?;
+    serde_json::from_str(&text)
+        .map_err(|err| ConfigError::new_err(format!("invalid {label} json: {err}")))
 }

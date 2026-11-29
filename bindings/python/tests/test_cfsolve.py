@@ -60,6 +60,18 @@ class FailingArtifactSink:
         pass
 
 
+class FailingProgressSink:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def artifact(self, name: str, contents: bytes) -> None:
+        pass
+
+    def progress(self, message: str) -> None:
+        self.calls += 1
+        raise RuntimeError(f"progress callback failed: {message}")
+
+
 def start_http_server(status: int, body: str) -> tuple[HTTPServer, str]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -96,6 +108,7 @@ class TestCfSolveBinding(unittest.TestCase):
         self.assertIsNotNone(cfsolve.Cookie)
         self.assertIsNotNone(cfsolve.PageDocument)
         self.assertIsNotNone(cfsolve.Outcome)
+        self.assertIsNotNone(cfsolve.SinkProtocol)
 
     def test_browser_read_and_invalid_path(self) -> None:
         browser = Browser.read(PROFILE_PATH)
@@ -110,6 +123,8 @@ class TestCfSolveBinding(unittest.TestCase):
         browser = Browser.from_json(fp, answers=ans, challenge_page_answers=cp_ans)
         self.assertIsInstance(browser, Browser)
 
+        with self.assertRaises(ConfigError):
+            Browser.from_json({})
         with self.assertRaises(ConfigError):
             Browser.from_json("{invalid json")
         with self.assertRaises(ConfigError):
@@ -152,6 +167,14 @@ class TestCfSolveBinding(unittest.TestCase):
             _ = browser.solve_turnstile("https://example.com/", page_source="html")
         with self.assertRaises(ValueError):
             _ = browser.solve_turnstile("https://example.com/", page_source=cast(Any, "unknown"))
+        with self.assertRaises(ValueError):
+            _ = browser.clear_fetched(
+                FetchedPage(url="https://example.com/", status=9999, html="<html></html>")
+            )
+        with self.assertRaises(ValueError):
+            _ = browser.clear_fetched(
+                FetchedPage(url="not-a-valid-url", status=403, html="<html></html>")
+            )
 
     def test_async_blank_without_widget_raises_config_error(self) -> None:
         browser = Browser.read(PROFILE_PATH)
@@ -200,6 +223,38 @@ class TestCfSolveBinding(unittest.TestCase):
         with self.assertRaises(SinkError) as ctx:
             asyncio.run(run())
         self.assertIn("disk full", str(ctx.exception))
+
+    def test_sink_progress_exception_does_not_crash(self) -> None:
+        browser = Browser.read(PROFILE_PATH)
+        sink = FailingProgressSink()
+        options = Options(sink=sink)
+        server, url = start_http_server(200, "var x = 1;")
+        try:
+            page = FetchedPage(url=url, status=403, html=MINIMAL_CHALLENGE_HTML)
+
+            async def run() -> None:
+                await browser.clear_fetched(page, options=options)
+
+            with self.assertRaises(CfSolveError) as ctx:
+                asyncio.run(run())
+            self.assertNotIsInstance(ctx.exception, SinkError)
+            self.assertGreater(sink.calls, 0)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_network_error_on_closed_local_port(self) -> None:
+        browser = Browser.read(PROFILE_PATH)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        async def run() -> None:
+            await browser.solve(f"http://127.0.0.1:{port}/")
+
+        with self.assertRaises(NetworkError):
+            asyncio.run(run())
 
     def test_blocked_error_exposes_status_attribute(self) -> None:
         browser = Browser.read(PROFILE_PATH)

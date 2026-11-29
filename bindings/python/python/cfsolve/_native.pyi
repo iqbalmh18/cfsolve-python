@@ -27,8 +27,12 @@ class UnsupportedError(CfSolveError): ...
 
 class Options:
     proxy: str | None
-    trusted_root: bytes | bytearray | Sequence[int] | None
     sink: SinkProtocol | None
+
+    @property
+    def trusted_root(self) -> bytes | None: ...
+    @trusted_root.setter
+    def trusted_root(self, value: bytes | bytearray | Sequence[int] | None) -> None: ...
 
     def __init__(
         self,

@@ -1,3 +1,5 @@
+from typing import Protocol
+
 from ._native import (
     BlockedError,
     Browser,
@@ -18,6 +20,12 @@ from ._native import (
     Widget,
 )
 
+
+class SinkProtocol(Protocol):
+    def artifact(self, name: str, contents: bytes) -> None: ...
+    def progress(self, message: str) -> None: ...
+
+
 __all__ = [
     "BlockedError",
     "Browser",
@@ -34,6 +42,7 @@ __all__ = [
     "PageDocument",
     "RejectedError",
     "SinkError",
+    "SinkProtocol",
     "UnsupportedError",
     "Widget",
 ]
