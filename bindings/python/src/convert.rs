@@ -152,7 +152,9 @@ pub fn to_json_string(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<Stri
         return Ok(text);
     }
     let json_module = py.import("json")?;
-    json_module.call_method1("dumps", (value,))?.extract::<String>()
+    json_module
+        .call_method1("dumps", (value,))?
+        .extract::<String>()
 }
 
 #[cfg(test)]
@@ -247,7 +249,10 @@ mod tests {
         assert_eq!(py_clearance.cookies.len(), 2);
         assert_eq!(py_clearance.page.status, 200);
         let dict = py_clearance.cookie_dict();
-        assert_eq!(dict.get("cf_clearance").map(String::as_str), Some("clr-val"));
+        assert_eq!(
+            dict.get("cf_clearance").map(String::as_str),
+            Some("clr-val")
+        );
         assert_eq!(dict.get("__cf_bm").map(String::as_str), Some("bm-val"));
 
         let token_outcome = to_py_outcome(cfsolve::Outcome::Token("tok-abc".to_owned()));
@@ -263,7 +268,10 @@ mod tests {
         assert!(cleared_outcome.is_cleared());
         assert!(cleared_outcome.token.is_none());
         assert_eq!(
-            cleared_outcome.clearance.as_ref().map(|c| c.clearance.as_str()),
+            cleared_outcome
+                .clearance
+                .as_ref()
+                .map(|c| c.clearance.as_str()),
             Some("clr-val")
         );
     }

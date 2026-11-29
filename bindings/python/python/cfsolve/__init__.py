@@ -1,3 +1,4 @@
+from enum import Enum
 from typing import Protocol
 
 from ._native import (
@@ -21,6 +22,11 @@ from ._native import (
 )
 
 
+class Profile(str, Enum):
+    SAFARI_26_IOS = "safari-26-ios"
+    CHROME_149_LINUX = "chrome-149-linux"
+
+
 class SinkProtocol(Protocol):
     def artifact(self, name: str, contents: bytes) -> None: ...
     def progress(self, message: str) -> None: ...
@@ -40,6 +46,7 @@ __all__ = [
     "Options",
     "Outcome",
     "PageDocument",
+    "Profile",
     "RejectedError",
     "SinkError",
     "SinkProtocol",

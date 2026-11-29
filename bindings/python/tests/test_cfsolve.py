@@ -21,6 +21,7 @@ from cfsolve import (
     NotChallengedError,
     Options,
     Outcome,
+    Profile,
     RejectedError,
     SinkError,
     UnsupportedError,
@@ -108,7 +109,18 @@ class TestCfSolveBinding(unittest.TestCase):
         self.assertIsNotNone(cfsolve.Cookie)
         self.assertIsNotNone(cfsolve.PageDocument)
         self.assertIsNotNone(cfsolve.Outcome)
+        self.assertIsNotNone(cfsolve.Profile)
         self.assertIsNotNone(cfsolve.SinkProtocol)
+
+    def test_browser_impersonate_bundled_profiles(self) -> None:
+        self.assertIsInstance(Browser.impersonate(), Browser)
+        self.assertIsInstance(Browser.impersonate(Profile.SAFARI_26_IOS), Browser)
+        self.assertIsInstance(Browser.impersonate(Profile.CHROME_149_LINUX), Browser)
+        self.assertIsInstance(Browser.impersonate("chrome-149-linux"), Browser)
+        with self.assertRaises(ConfigError):
+            Browser.impersonate("unknown-profile")
+        with self.assertRaises(ConfigError):
+            Browser.impersonate("../safari-26-ios")
 
     def test_browser_read_and_invalid_path(self) -> None:
         browser = Browser.read(PROFILE_PATH)

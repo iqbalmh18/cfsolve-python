@@ -21,11 +21,34 @@ pub struct PyBrowser {
 #[pymethods]
 impl PyBrowser {
     #[classmethod]
-    pub fn read(
-        _cls: &Bound<'_, PyType>,
-        py: Python<'_>,
-        path: PathBuf,
-    ) -> PyResult<Self> {
+    #[pyo3(signature = (profile="safari-26-ios"))]
+    pub fn impersonate(_cls: &Bound<'_, PyType>, py: Python<'_>, profile: &str) -> PyResult<Self> {
+        if profile.is_empty()
+            || profile.contains('/')
+            || profile.contains('\\')
+            || profile.contains("..")
+        {
+            return Err(ConfigError::new_err(format!(
+                "unknown profile: {profile:?}"
+            )));
+        }
+        let pkg_file: PathBuf = py.import("cfsolve")?.getattr("__file__")?.extract()?;
+        let Some(pkg_dir) = pkg_file.parent() else {
+            return Err(ConfigError::new_err(
+                "could not locate cfsolve package directory",
+            ));
+        };
+        let path = pkg_dir.join("profiles").join(format!("{profile}.json"));
+        let browser = py
+            .detach(|| cfsolve::Browser::read(&path))
+            .map_err(|err| to_py_err(py, err))?;
+        Ok(Self {
+            inner: Arc::new(browser),
+        })
+    }
+
+    #[classmethod]
+    pub fn read(_cls: &Bound<'_, PyType>, py: Python<'_>, path: PathBuf) -> PyResult<Self> {
         let browser = py
             .detach(|| cfsolve::Browser::read(path))
             .map_err(|err| to_py_err(py, err))?;

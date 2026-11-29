@@ -56,9 +56,7 @@ pub fn to_py_err(py: Python<'_>, error: cfsolve::Error) -> PyErr {
             let _ = err.value(py).setattr("stage", stage);
             err
         }
-        cfsolve::Error::Sink(_) => {
-            SinkError::new_err(format!("{:#}", anyhow::Error::new(error)))
-        }
+        cfsolve::Error::Sink(_) => SinkError::new_err(format!("{:#}", anyhow::Error::new(error))),
         cfsolve::Error::Unsupported(_) => {
             UnsupportedError::new_err(format!("{:#}", anyhow::Error::new(error)))
         }

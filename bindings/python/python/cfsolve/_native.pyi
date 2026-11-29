@@ -120,6 +120,8 @@ class Outcome:
 
 class Browser:
     @classmethod
+    def impersonate(cls, profile: str = "safari-26-ios") -> Browser: ...
+    @classmethod
     def read(cls, path: str | PathLike[str]) -> Browser: ...
     @classmethod
     def from_json(
