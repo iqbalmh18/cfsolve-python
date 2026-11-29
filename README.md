@@ -1,211 +1,302 @@
-# cfsolve
+# cfsolve-python
 
-cfsolve is a Rust library and command line tool that solves Cloudflare Turnstile
-widgets and challenge pages without a headless browser. It returns a Turnstile
-token for widgets or a `cf_clearance` cookie for challenge pages.
+> Independent fork of [chris124567/cfsolve](https://github.com/chris124567/cfsolve) by **Christopher Tarry** (MIT License, `Copyright (c) 2026 Christopher Tarry`), maintained at [iqbalmh18/cfsolve-python](https://github.com/iqbalmh18/cfsolve-python). See [`LICENSE`](LICENSE).
 
-Turnstile widgets can be solved using the page URL, the sitekey, and optionally the
-page's HTML (this should not be required in most cases).  Challenge pages require a direct
-fetch or the HTML of the page.
+Cloudflare Turnstile widgets and interstitial challenge pages normally require running JavaScript inside a real browser. `cfsolve-python` solves these challenges directly in Python using `asyncio` by emulating a browser profile (TLS/HTTP2 fingerprint and recorded browser probe answers), without launching Chromium or Playwright.
 
-## Browser profiles
+### Supported Challenge Types
 
-cfsolve impersonates a specific browser, described by a profile file. One is
-included: `profiles/safari-26-ios.json` (Safari on iPhone).
+- **Turnstile Widgets** (returns a token string):
+  - `managed`
+  - `non-interactive`
+  - `invisible`
+- **Cloudflare Challenge Pages** (returns `cf_clearance` + cookies + page HTML):
+  - `managed`
+  - `non-interactive`
+  - `interactive`
+  - `precursor_interstitial`
 
-Each profile references recorded responses to the challenge's browser checks,
-stored as JSON in a directory. Keep each profile with its directory when you
-copy. Producing these files requires some manual (or AI) effort though it can
-be greatly aided by solving challenges in a real web browser with the proxy
-set to the address of a running `capture-proxy`, which records the decoded
-payloads sent to Cloudflare.  Currently only Safari and Chrome(ium) profile
-types are supported.
+> [!NOTE]
+> When using `cf_clearance` cookies returned by `clear()`, `clear_fetched()`, or `solve()`, send follow-up HTTP requests from the **same IP address and User-Agent** as the browser profile you loaded (for example [`profiles/safari-26-ios.json`](profiles/safari-26-ios.json)).
 
-## Building
+---
 
-You need the Rust version pinned in `rust-toolchain.toml`, plus CMake, a C/C++
-compiler, libclang, and Git (to patch and build BoringSSL).
+## What Changed
 
-```sh
-cargo build --release --bin challenge
+Compared to the upstream Rust-only repository, this fork focuses on Python usability and packaging:
+
+- **Python distribution (`cfsolve-python`)**: Packaged with PyO3 and Maturin under `bindings/python/`.
+- **Clean Python namespace**: Imports as `import cfsolve`, backed by the `cfsolve._native` extension and full `.pyi` type stubs (`py.typed`).
+- **Leaner native wheel**: The Python extension builds only the solver core without bundling unused Rust MITM proxy/capture tooling.
+
+---
+
+## What's New
+
+- **Native Python `asyncio` API**: `Browser`, `Options`, `Widget`, `FetchedPage`, `Outcome`, `Clearance`, `Cookie`, `PageDocument`, `SinkProtocol`, and typed `CfSolveError` exceptions.
+- **Precursor interstitial support**: Added support for `precursor_interstitial` challenge pages returning `cf_clearance`.
+- **Hardening & regression tests**: Bounded WebSocket probe close timeouts, improved challenge script handling, and an offline + async cancellation test suite in Python.
+
+---
+
+## Architecture
+
+```text
+Your Python App (asyncio)
+    ↓
+cfsolve Python API (cfsolve/__init__.py, _native.pyi)
+    ↓
+PyO3 Adapter (cfsolve._native)
+    ↓
+Rust Execution Engine (HTTP/TLS impersonation, JS solver)
 ```
 
-## Command line tool
+Python handles ergonomics, typing, and `asyncio` integration, while Rust performs the heavy network and challenge-solving work concurrently without blocking the Python GIL.
 
-```sh
-./target/release/challenge --page 'https://example.com/login' /tmp/solve \
-  --solve --fingerprint profiles/safari-26-ios.json
+---
+
+## Installation
+
+Requires **Python >= 3.10** (verified on CPython 3.13, Linux `x86_64`).
+
+```bash
+uv add cfsolve-python
+# or with pip
+pip install cfsolve-python
 ```
 
-On success it prints the token (or `cf_clearance=...`) and sends progress
-to stderr. The directory argument holds all requests and responses for
-debugging, so it must be empty or not exist yet.
+### Building from source
 
-By default it solves the first Turnstile widget on the page, or clears
-the challenge page. To pick one widget when the page has several, pass its
-sitekey, with its action and cData when the site sets them. With `--sitekey`,
-it fails on a challenge page.
+If no prebuilt wheel is available for your platform, you need:
 
-```sh
-./target/release/challenge --page 'https://example.com/login' /tmp/solve \
-  --solve --fingerprint profiles/safari-26-ios.json \
-  --sitekey 'SITEKEY' --action 'login' --cdata 'CUSTOM_DATA'
+- Rust toolchain (see `rust-toolchain.toml`)
+- CMake, a C/C++ compiler, `libclang`, and `git`
+- `uv` or `maturin` (`>=1.7,<2.0`)
+
+```bash
+cd bindings/python
+uvx maturin build --release
 ```
 
-If you only have a sitekey, add `--blank-page` and set `--page` to the
-site's real URL.
+---
 
-| Option | Description |
-| --- | --- |
-| `--fingerprint <file>` | Browser profile file to use. Required. |
-| `--page <url>` | The page with the widget, or the challenge page. |
-| `--solve` | Solve the widget or challenge. Without this, cfsolve stops after sending the widget's first payload. |
-| `--sitekey <key>` | Select a widget by sitekey. |
-| `--action <value>`, `--cdata <value>` | Override the widget's action and cData. This needs `--sitekey`. |
-| `--blank-page` | Skip loading the page. Render the widget on a blank page at the page URL. This needs `--solve` and `--sitekey`. |
-| `--proxy <url>` | Send every request through an `http://`, `https://`, `socks5://`, or `socks5h://` proxy. Put credentials in the URL, as in `socks5h://user:password@host:1080`. |
-| `-h`, `--help` | Show help. |
+## Quick Start
 
-## Library
+### 1. Auto-detect Widget or Challenge Page (`browser.solve`)
 
-Add cfsolve as a path dependency and copy its `[patch]` section, since
-Cargo only reads patches from the top-level `Cargo.toml`:
+Use `solve()` when you are not sure whether a URL shows a Turnstile widget or a Cloudflare challenge page:
 
-```toml
-[dependencies]
-cfsolve = { path = "/path/to/cfsolve", default-features = false }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```python
+import asyncio
+from pathlib import Path
 
-[patch.crates-io]
-btls-sys = { path = "/path/to/cfsolve/vendor/btls-sys" }
-wreq = { path = "/path/to/cfsolve/vendor/wreq" }
-http2 = { path = "/path/to/cfsolve/vendor/http2" }
+from cfsolve import Browser, CfSolveError
+
+
+async def main() -> None:
+    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+
+    try:
+        outcome = await browser.solve("https://example.com/")
+        if outcome.is_token:
+            print("Turnstile token:", outcome.token)
+        elif outcome.is_cleared and outcome.clearance is not None:
+            print("cf_clearance:", outcome.clearance.clearance)
+            print("Cookies:", outcome.clearance.cookie_dict())
+            print("Final URL:", outcome.clearance.page.url)
+    except CfSolveError as err:
+        print(f"Failed ({type(err).__name__}): {err}")
+
+
+asyncio.run(main())
 ```
 
-`default-features = false` turns off the internal tools so only the solver remains.
-Use the Rust version in `rust-toolchain.toml` or newer.
+### 2. Solve a Turnstile Widget (`browser.solve_turnstile`)
 
-```rust
-use cfsolve::{Browser, Options, PageSource, Turnstile};
+If you already know the `sitekey` (and optional `action` / `cdata`), you can solve directly on a blank page without fetching the target HTML:
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let browser = Browser::read("/path/to/cfsolve/profiles/safari-26-ios.json")?;
-    let options = Options::default();
+```python
+import asyncio
+from pathlib import Path
 
-    let turnstile = Turnstile {
-        url: "https://example.com/login".parse()?,
-        page: PageSource::Navigate,
-        widget: None,
-    };
-    let token = browser.solve_turnstile(turnstile, &options).await?;
-    println!("{token}");
+from cfsolve import Browser, Widget
 
-    let cleared = browser.clear(&"https://example.com/".parse()?, &options).await?;
-    println!("cf_clearance={}", cleared.clearance);
-    println!("{} cookies; protected page: {}", cleared.cookies.len(), cleared.page.url);
-    Ok(())
-}
+
+async def main() -> None:
+    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+
+    token = await browser.solve_turnstile(
+        "https://example.com/login",
+        page_source="blank",
+        widget=Widget(sitekey="0x4AAAAAA000000000000000", action="login"),
+    )
+    print("Token:", token)
+
+
+asyncio.run(main())
 ```
 
-Load a `Browser` once and share it. Concurrent operations each get their own
-connections and cookies.
+You can also use `page_source="navigate"` (default) to let `cfsolve` fetch the page automatically, or `page_source="html"` with `html="..."` if you already fetched the page yourself.
 
-Send the `cf_clearance` cookie from the same IP address and user agent
-as the profile, or Cloudflare will reject it.
+### 3. Clear a Challenge Page (`browser.clear` / `browser.clear_fetched`)
 
-### Turnstile with a sitekey or your own HTML
+```python
+import asyncio
+from pathlib import Path
 
-`PageSource::Navigate` fetches the page. With only a URL and sitekey, use
-`PageSource::Blank` and specify the widget:
+from cfsolve import Browser, FetchedPage
 
-```rust
-use cfsolve::{PageSource, Turnstile, Widget};
 
-let turnstile = Turnstile {
-    url: "https://example.com/login".parse()?,
-    page: PageSource::Blank,
-    widget: Some(Widget {
-        sitekey: "SITEKEY".into(),
-        action: Some("login".into()),
-        cdata: None,
-    }),
-};
-let token = browser.solve_turnstile(turnstile, &options).await?;
+async def main() -> None:
+    browser = Browser.read(Path("profiles/safari-26-ios.json"))
+
+    # Option A: let cfsolve fetch and clear the URL
+    clearance = await browser.clear("https://example.com/")
+    print("Cookies:", clearance.cookie_dict())
+
+    # Option B: pass a challenge page you already fetched
+    page = FetchedPage(url="https://example.com/", status=403, html="<html>...</html>")
+    clearance = await browser.clear_fetched(page)
+    print("cf_clearance:", clearance.clearance)
+
+
+asyncio.run(main())
 ```
 
-Set `action` and `cdata` to the values the site uses, or `None` when the site
-doesn't set them. You can also pass a `Widget` with `PageSource::Navigate` to pick
-one widget out of several or to supply one the site adds with JavaScript.
+### 4. Proxy, Custom CA, & Progress Logging (`Options`)
 
-For a page you have already loaded, such as one behind a login, pass its URL and
-HTML:
+```python
+from cfsolve import Browser, Options, SinkProtocol
 
-```rust
-PageSource::Html {
-    html: std::fs::read_to_string("account.html")?,
-    referrer_policy: None, // Or the response's Referrer-Policy header.
-}
+
+class ConsoleSink:
+    def artifact(self, name: str, contents: bytes) -> None:
+        print(f"[artifact] {name}: {len(contents)} bytes")
+
+    def progress(self, message: str) -> None:
+        print(f"[progress] {message}")
+
+
+sink: SinkProtocol = ConsoleSink()
+options = Options(proxy="socks5h://127.0.0.1:1080", sink=sink)
 ```
 
-The widget runs in a cross-site iframe, so you don't need your login cookies.
-With `Html`, `widget: None` solves the first widget on the page, while `Blank`
-always needs a `Widget` and renders it on a blank page at the site's URL.
+You can also load a `Browser` from in-memory JSON strings or dicts instead of a file:
 
-### Challenge pages
-
-`browser.clear(&url, &options)` fetches the page and clears the challenge. The
-`Clearance` it returns contains the `cf_clearance` cookie, all cookies for the
-page, and the protected page. It fails with `Error::NotChallenged` when there's
-no challenge.
-
-If you fetched the challenge page yourself, pass the response as a
-`FetchedPage` to `browser.clear_fetched(page, &options)`. Use the same IP and user
-agent as the profile.
-
-If you don't know whether a URL shows a widget or a challenge page, use
-`browser.solve`, which covers both cases:
-
-```rust
-use cfsolve::Outcome;
-
-match browser.solve(&url, &options).await? {
-    Outcome::Token(token) => println!("{token}"),
-    Outcome::Cleared(cleared) => println!("cf_clearance={}", cleared.clearance),
-}
+```python
+browser = Browser.from_json(fingerprint_dict, answers=answers_dict)
 ```
 
-### Options
+### 5. Scraping Workflow (Lazy Solve + Reusing `cf_clearance`)
 
-Set a proxy per operation through `Options`, using HTTP, HTTPS, or SOCKS5:
+In a scraper, load `Browser` once and only call `clear_fetched()` when your HTTP client hits a Cloudflare challenge. Reuse the returned `clearance.cookie_dict()` together with the **same proxy/IP** and the profile's **`User-Agent`**:
 
-```rust
-let options = cfsolve::Options {
-    proxy: Some("socks5h://127.0.0.1:1080".into()),
-    ..Default::default()
-};
+```python
+import json
+from pathlib import Path
+
+from cfsolve import Browser, FetchedPage, NotChallengedError, Options
+
+profile_path = Path("profiles/safari-26-ios.json")
+profile_data = json.loads(profile_path.read_text(encoding="utf-8"))
+user_agent = profile_data["transport"]["headers"]["User-Agent"]
+proxy = "socks5h://127.0.0.1:1080"
+
+browser = Browser.read(profile_path)
+options = Options(proxy=proxy)
+
+
+async def fetch_with_clearance(url: str) -> tuple[str, dict[str, str]]:
+    # 1. Fetch with your own HTTP client using the same User-Agent and proxy
+    status, html, set_cookies = await your_http_get(
+        url, headers={"User-Agent": user_agent}, proxy=proxy
+    )
+
+    # 2. If challenged, clear it and reuse the returned cookies
+    try:
+        clearance = await browser.clear_fetched(
+            FetchedPage(url=url, status=status, html=html, set_cookies=set_cookies),
+            options=options,
+        )
+        return clearance.page.html, clearance.cookie_dict()
+    except NotChallengedError:
+        return html, {}
 ```
 
-Library operations are silent by default. For progress messages and debug files,
-implement `Sink` and set `options.sink` to `Some(Arc::new(your_sink))`.
+> [!IMPORTANT]
+> `Browser.solve_turnstile`, `Browser.clear`, `Browser.clear_fetched`, and `Browser.solve` return an `asyncio.Future`. Await them directly or pass them to `asyncio.gather(...)`. Do **not** pass them directly to `asyncio.create_task(...)` (which expects a coroutine); wrap the `await` in an `async def` function if you need a `Task`.
 
-### Errors
+---
 
-| Error | Cause | Retry? |
+## API Reference
+
+### `Browser`
+
+| Method | Description | Return Type |
 | --- | --- | --- |
-| `Error::Network` | Connection failed. | Yes |
-| `Error::Rejected` | Cloudflare rejected the solution. | Yes |
-| `Error::Blocked` | The site returned an error page instead of a challenge. | No |
-| `Error::Challenged` | You asked for a Turnstile token but got a challenge page. | Yes, after clearing it |
-| `Error::NotChallenged` | You asked for a challenge clearance but there was no challenge. | No |
-| `Error::Config` | Invalid profile or options. | No |
-| `Error::Unsupported` | Any other failure, such as a new challenge build or a page with no widget. | No |
+| `Browser.read(path)` | Load a browser profile from a JSON file (`str \| PathLike[str]`). | `Browser` |
+| `Browser.from_json(fingerprint, answers=None, challenge_page_answers=None)` | Load a browser profile from JSON strings or dicts. | `Browser` |
+| `browser.solve(url, options=None)` | Solve either a Turnstile widget or a challenge page. | `Future[Outcome]` |
+| `browser.solve_turnstile(url, page_source="navigate", html=None, referrer_policy=None, widget=None, options=None)` | Solve a Turnstile widget (`page_source`: `"navigate"`, `"html"`, or `"blank"`). | `Future[str]` |
+| `browser.clear(url, options=None)` | Fetch and clear a Cloudflare challenge page. | `Future[Clearance]` |
+| `browser.clear_fetched(page, options=None)` | Clear a challenge page from a pre-fetched `FetchedPage`. | `Future[Clearance]` |
 
-## Contributions (new policy as of 2026-11-07)
+### Data & Configuration Types
 
-Thank you to everyone who has contributed via pull requests.  Unfortunately, there has been a very large volume of them, which I lack the time to meaningfully review.  For that reason I would encourage you to fork the project instead.  I will not be maintaining this a few weeks from now, so forking will become necessary regardless.  If you think an exception should be made in the mean time, please email me.
+| Type | Key Attributes / Methods |
+| --- | --- |
+| `Options(proxy=None, trusted_root=None, sink=None)` | Per-call proxy URL, optional trusted root certificate bytes (`bytes \| bytearray \| Sequence[int] \| None`; getter returns `bytes \| None`), and optional `SinkProtocol` callback. |
+| `Widget(sitekey, action=None, cdata=None)` | Explicit Turnstile widget parameters. |
+| `FetchedPage(url, status, html, referrer_policy=None, set_cookies=())` | Pre-fetched challenge response passed to `clear_fetched`. |
+| `Outcome` | `.kind` (`"token"` \| `"cleared"`), `.token`, `.clearance`, `.is_token`, `.is_cleared`. |
+| `Clearance` | `.clearance`, `.cookies` (`list[Cookie]`), `.page` (`PageDocument`), `.cookie_dict()`. |
+| `Cookie` | `.name`, `.value`, `.domain`, `.path`, `.http_only`, `.secure`, `.same_site`, `.max_age`, `.expires_epoch_s`. |
+| `PageDocument` | `.url`, `.status`, `.html`. |
+| `SinkProtocol` | `typing.Protocol` with `artifact(name: str, contents: bytes) -> None` and `progress(message: str) -> None`. |
 
-## License
+### Exceptions
 
-MIT, except for the patched dependencies in `vendor/`, which keep their own
-licenses.
+All solver exceptions inherit from `CfSolveError`:
+
+| Exception | When it is raised | Extra Attributes |
+| --- | --- | --- |
+| `ConfigError` | Invalid profile, JSON, or options. | — |
+| `NetworkError` | Connection or transport failure. | — |
+| `BlockedError` | Target returned an error page instead of a challenge. | `.status: int` |
+| `ChallengedError` | `solve_turnstile` hit a full challenge page (clear it first). | `.status: int` |
+| `NotChallengedError` | `clear` / `clear_fetched` found no challenge page. | — |
+| `RejectedError` | Cloudflare rejected the challenge submission. | `.stage: str` |
+| `SinkError` | Python `sink.artifact(...)` raised an exception. | — |
+| `UnsupportedError` | Unrecognized challenge build or missing widget. | — |
+
+---
+
+## Development & Testing
+
+```bash
+# Rust checks & unit tests
+cargo fmt --check
+cargo check --workspace
+cargo check --lib --no-default-features
+cargo clippy --lib --tests
+cargo test --lib
+
+# Python binding Rust tests, lint, & typecheck
+cargo test --lib --manifest-path bindings/python/Cargo.toml
+uvx ruff check bindings/python
+uvx pyright --pythonpath bindings/python/.venv/bin/python bindings/python
+
+# Build release wheel
+cd bindings/python && uvx maturin build --release
+
+# Run Python test suite (offline by default; set CFSOLVE_LIVE_TESTS=1 for live test)
+pytest bindings/python/tests/test_cfsolve.py -v
+```
+
+---
+
+## License & Credits
+
+- **License**: MIT (`Copyright (c) 2026 Christopher Tarry`). See [`LICENSE`](LICENSE).
+- **Upstream**: [`chris124567/cfsolve`](https://github.com/chris124567/cfsolve).
+- **Vendored dependencies**: Patched crates in [`vendor/`](vendor/) (`btls-sys`, `wreq`, `http2`) retain their respective upstream licenses.
