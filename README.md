@@ -190,16 +190,16 @@ In a scraper, load `Browser` once and only call `clear_fetched()` when your HTTP
 
 ```python
 import json
-from pathlib import Path
+from importlib.resources import files
 
-from cfsolve import Browser, FetchedPage, NotChallengedError, Options
+from cfsolve import Browser, FetchedPage, NotChallengedError, Options, Profile
 
-profile_path = Path("profiles/safari-26-ios.json")
-profile_data = json.loads(profile_path.read_text(encoding="utf-8"))
+profile = Profile.CHROME_149_LINUX
+profile_data = json.loads((files("cfsolve") / "profiles" / f"{profile.value}.json").read_text(encoding="utf-8"))
 user_agent = profile_data["transport"]["headers"]["User-Agent"]
 proxy = "socks5h://127.0.0.1:1080"
 
-browser = Browser.read(profile_path)
+browser = Browser.impersonate(profile)
 options = Options(proxy=proxy)
 
 
