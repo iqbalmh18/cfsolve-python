@@ -1,7 +1,7 @@
 //! Extracts a session's encoding constants and payload template without relying on randomized
 //! names. The encoding algorithms are implemented in `crate::challenge::codec`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 
 use anyhow::{Context, Result};
@@ -10,11 +10,11 @@ use num_bigint::BigUint;
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
-    CallExpression, Expression, Function, FunctionBody, IfStatement, ObjectExpression, Statement,
-    VariableDeclarator,
+    BlockStatement, CallExpression, Expression, Function, FunctionBody, FunctionType,
+    IdentifierReference, IfStatement, ObjectExpression, Program, Statement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
-use oxc::semantic::ScopeFlags;
+use oxc::semantic::{ScopeFlags, SymbolId};
 use serde::Serialize;
 use url::Url;
 
@@ -140,8 +140,11 @@ impl<'source> PreparedSession<'source> {
             encoders: BTreeSet::new(),
             programs: BTreeMap::new(),
             templates: Vec::new(),
+            functions: HashMap::new(),
+            pending_functions: Vec::new(),
+            visited_functions: BTreeSet::new(),
         };
-        components.visit_program(script.program);
+        components.collect(script.program);
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
@@ -474,9 +477,57 @@ struct Components<'session, 'a> {
     /// Orchestrators may repeat a program for different startup paths.
     programs: BTreeMap<String, String>,
     templates: Vec<Result<Vec<Field>>>,
+    functions: HashMap<SymbolId, &'a Function<'a>>,
+    pending_functions: Vec<SymbolId>,
+    visited_functions: BTreeSet<SymbolId>,
+}
+
+impl<'a> Components<'_, 'a> {
+    fn collect(&mut self, program: &'a Program<'a>) {
+        self.visit_program(program);
+        while let Some(symbol) = self.pending_functions.pop() {
+            if let Some(&function) = self.functions.get(&symbol)
+                && let Some(body) = &function.body
+            {
+                self.visit_function_body(body);
+            }
+        }
+    }
 }
 
 impl<'a> Visit<'a> for Components<'_, 'a> {
+    fn visit_function(&mut self, function: &Function<'a>, flags: ScopeFlags) {
+        if function.r#type == FunctionType::FunctionDeclaration
+            && let Some(id) = &function.id
+        {
+            let symbol = id.symbol_id();
+            let ptr = self.script.lend(function, AstKind::as_function);
+            self.functions.insert(symbol, ptr);
+            return;
+        }
+        walk::walk_function(self, function, flags);
+    }
+
+    fn visit_identifier_reference(&mut self, ident: &IdentifierReference<'a>) {
+        if let Some(symbol) = self.script.symbol(ident)
+            && self.visited_functions.insert(symbol)
+        {
+            self.pending_functions.push(symbol);
+        }
+    }
+
+    fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
+        let options = self.options;
+        let statements = &self.script.lend(block, AstKind::as_block_statement).body;
+        source::visit_reachable_statements(self, statements, options);
+    }
+
+    fn visit_function_body(&mut self, body: &FunctionBody<'a>) {
+        let options = self.options;
+        let statements = &self.script.lend(body, AstKind::as_function_body).statements;
+        source::visit_reachable_statements(self, statements, options);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if vm::calls_runner(call, &self.runner)
             && let Some(program) = call
@@ -556,5 +607,39 @@ mod tests {
         );
         assert!(!defines_p3("P3 = 1;"));
         assert!(!defines_p3("P3 = (function() {}, 1);"));
+    }
+
+    #[test]
+    fn components_skips_unreachable_function_declarations_while_visiting_hoisted_ones() {
+        let source = r#"(function() {
+            reachable();
+            function reachable() {
+                run("reachable-program");
+            }
+            if (window._cf_chl_opt.pi) {
+                return;
+            }
+            unreachable();
+            function unreachable() {
+                run("unreachable-program");
+            }
+        })();"#;
+        let parsed = ParsedScript::parse("t.js", source).unwrap();
+        let script = parsed.script();
+        let options = Options::from_iter([("pi".to_owned(), JsValue::Bool(true))]);
+        let mut components = Components {
+            script,
+            options: &options,
+            runner: "run".to_owned(),
+            encoders: BTreeSet::new(),
+            programs: BTreeMap::new(),
+            templates: Vec::new(),
+            functions: HashMap::new(),
+            pending_functions: Vec::new(),
+            visited_functions: BTreeSet::new(),
+        };
+        components.collect(script.program);
+        assert!(components.programs.contains_key("reachable-program"));
+        assert!(!components.programs.contains_key("unreachable-program"));
     }
 }

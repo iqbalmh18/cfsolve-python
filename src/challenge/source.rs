@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result, ensure};
 use oxc::ast::ast::{
     Argument, AssignmentExpression, BinaryExpression, CallExpression, Expression, Function,
-    IfStatement, ObjectExpression, UnaryExpression,
+    IfStatement, ObjectExpression, Statement, UnaryExpression,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::ScopeFlags;
@@ -37,7 +37,12 @@ const PAYLOAD_FIELDS: usize = 20;
 const INITIAL_CHALLENGE: &str = "chl_api_";
 /// Challenge types used by page orchestrators. Count these only when no option has an iframe's
 /// `chl_api_` type. A page may require interaction but cannot be invisible.
-const PAGE_CHALLENGES: [&str; 3] = ["managed", "non-interactive", "interactive"];
+const PAGE_CHALLENGES: [&str; 4] = [
+    "managed",
+    "non-interactive",
+    "interactive",
+    "precursor_interstitial",
+];
 /// Turnstile iframe modes echoed by the embedding page's summary.
 const WIDGET_MODES: [&str; 3] = ["managed", "non-interactive", "invisible"];
 
@@ -178,22 +183,74 @@ pub(crate) fn is_payload_template(object: &ObjectExpression<'_>, options: &Optio
         && read.any(|value| challenge(value) || !in_iframe && PAGE_CHALLENGES.contains(&value))
 }
 
-/// Visits branches using known option values. For a condition guarded by an unset option,
-/// visits only `else`; otherwise visits both branches. This skips an unused second payload
-/// template in page orchestrators.
+fn option_branch(conditional: &IfStatement<'_>, options: &Options) -> Option<bool> {
+    expression::option_key(conditional.test.without_parentheses())
+        .map(|option| option_truthy(options, option))
+}
+
+/// Visits branches using known option values. For a condition guarded by an unset or falsy
+/// option, visits only `else`; for a truthy option, visits only `then`.
 pub(crate) fn visit_taken_branches<'a, V: Visit<'a>>(
     visitor: &mut V,
     conditional: &IfStatement<'a>,
     options: &Options,
 ) {
-    if expression::option_key(conditional.test.without_parentheses())
-        .is_some_and(|option| !options.contains_key(option))
-    {
-        if let Some(alternate) = &conditional.alternate {
-            visitor.visit_statement(alternate);
+    match option_branch(conditional, options) {
+        Some(false) => {
+            if let Some(alternate) = &conditional.alternate {
+                visitor.visit_statement(alternate);
+            }
         }
-    } else {
-        walk::walk_if_statement(visitor, conditional);
+        Some(true) => {
+            visitor.visit_statement(&conditional.consequent);
+        }
+        None => {
+            walk::walk_if_statement(visitor, conditional);
+        }
+    }
+}
+
+/// Visits `statements` in order, stopping after a statement that unconditionally returns under
+/// `options`.
+pub(crate) fn visit_reachable_statements<'a, V: Visit<'a>>(
+    visitor: &mut V,
+    statements: &'a [Statement<'a>],
+    options: &Options,
+) {
+    for statement in statements {
+        visitor.visit_statement(statement);
+        if statement_returns(statement, options) {
+            break;
+        }
+    }
+}
+
+fn option_truthy(options: &Options, key: &str) -> bool {
+    match options.get(key) {
+        None | Some(JsValue::Null | JsValue::Undefined) => false,
+        Some(JsValue::Bool(value)) => *value,
+        Some(JsValue::String(value)) => !value.is_empty(),
+        Some(JsValue::Number(value)) => *value != 0.0 && !value.is_nan(),
+        Some(JsValue::Object(_) | JsValue::Array(_)) => true,
+    }
+}
+
+fn statement_returns(statement: &Statement<'_>, options: &Options) -> bool {
+    match statement {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) => true,
+        Statement::BlockStatement(block) => block
+            .body
+            .iter()
+            .any(|inner| statement_returns(inner, options)),
+        Statement::IfStatement(conditional) => match option_branch(conditional, options) {
+            Some(true) => statement_returns(&conditional.consequent, options),
+            Some(false) => conditional
+                .alternate
+                .as_ref()
+                .is_some_and(|alternate| statement_returns(alternate, options)),
+            None => false,
+        },
+        _ => false,
     }
 }
 
@@ -432,6 +489,118 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn finds_payload_template_for_precursor_interstitial() {
+        let fields: String = (0..PAYLOAD_FIELDS)
+            .map(|index| format!("f{index}: {index}, "))
+            .collect();
+        let template = format!("{{ {fields}kind: b._cf_chl_opt.mode }}");
+        ast::with_expression(&template, |_, template| {
+            let Expression::ObjectExpression(template) = template else {
+                panic!("not an object");
+            };
+            let page_options = Options::from_iter([
+                ("mode".to_owned(), JsValue::from("precursor_interstitial")),
+                ("other".to_owned(), JsValue::from("x")),
+            ]);
+            assert!(is_payload_template(template, &page_options));
+
+            let iframe_options = Options::from_iter([
+                ("mode".to_owned(), JsValue::from("precursor_interstitial")),
+                ("other".to_owned(), JsValue::from("chl_api_m")),
+            ]);
+            assert!(!is_payload_template(template, &iframe_options));
+        });
+    }
+
+    #[test]
+    fn visits_only_taken_option_branches_and_stops_after_returning_guard() {
+        struct CallCollector<'s, 'a> {
+            script: Script<'a>,
+            options: &'s Options,
+            calls: Vec<String>,
+        }
+        impl<'a> Visit<'a> for CallCollector<'_, 'a> {
+            fn visit_function_body(&mut self, body: &oxc::ast::ast::FunctionBody<'a>) {
+                let statements = &self
+                    .script
+                    .lend(body, oxc::ast::AstKind::as_function_body)
+                    .statements;
+                visit_reachable_statements(self, statements, self.options);
+            }
+
+            fn visit_if_statement(&mut self, conditional: &IfStatement<'a>) {
+                visit_taken_branches(self, conditional, self.options);
+            }
+
+            fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+                if let Expression::Identifier(ident) = &call.callee {
+                    self.calls.push(ident.name.to_string());
+                }
+                walk::walk_call_expression(self, call);
+            }
+        }
+
+        let collect_calls = |source: &str, options: &Options| -> Vec<String> {
+            let parsed = ast::ParsedScript::parse("t.js", source).unwrap();
+            let script = parsed.script();
+            let mut collector = CallCollector {
+                script,
+                options,
+                calls: Vec::new(),
+            };
+            visit_reachable_statements(&mut collector, &script.program.body, options);
+            collector.calls
+        };
+
+        let branch_source = "if (window._cf_chl_opt.pi) { taken(); } else { fallback(); }";
+        assert_eq!(collect_calls(branch_source, &Options::new()), ["fallback"]);
+        assert_eq!(
+            collect_calls(
+                branch_source,
+                &Options::from_iter([("pi".to_owned(), JsValue::Bool(false))]),
+            ),
+            ["fallback"]
+        );
+        assert_eq!(
+            collect_calls(
+                branch_source,
+                &Options::from_iter([("pi".to_owned(), JsValue::Bool(true))]),
+            ),
+            ["taken"]
+        );
+
+        let return_source =
+            "function f() { before(); if (window._cf_chl_opt.pi) { guard(); return; } after(); }";
+        assert_eq!(
+            collect_calls(
+                return_source,
+                &Options::from_iter([("pi".to_owned(), JsValue::Bool(true))]),
+            ),
+            ["before", "guard"]
+        );
+        assert_eq!(
+            collect_calls(
+                return_source,
+                &Options::from_iter([("pi".to_owned(), JsValue::Bool(false))]),
+            ),
+            ["before", "after"]
+        );
+
+        let throw_source = "function f() { before(); if (window._cf_chl_opt.pi) { guard(); throw new Error('stop'); } after(); }";
+        assert_eq!(
+            collect_calls(
+                throw_source,
+                &Options::from_iter([("pi".to_owned(), JsValue::Bool(true))]),
+            ),
+            ["before", "guard"]
+        );
+        assert_eq!(
+            collect_calls(throw_source, &Options::new()),
+            ["before", "after"]
+        );
     }
 
     #[test]

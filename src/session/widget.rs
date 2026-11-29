@@ -5,7 +5,7 @@ use serde::Serialize;
 use url::Url;
 use wreq::cookie::Cookie;
 
-use super::challenge_page::{self, OrchestratorSession};
+use super::challenge_page::{self, ChallengeFlow, OrchestratorSession};
 use super::channel::{Channel, Origin, PostResult, Stage};
 use super::initial::{self, EmbeddingPage, Fetched, Merged};
 use super::timing::Timer;
@@ -94,16 +94,19 @@ pub(crate) async fn native(
     solve: &Solve,
 ) -> Result<Outcome> {
     let landing = land(client, sink, document, navigation, page, expect).await?;
-    let embedding_page = landing.embedding_page();
-    let session = start_widget(client, sink, page, embedding_page).await?;
-    let completion = session.solve(embedding_page, solve).await?;
-    match landing {
-        Landing::Site(_) => Ok(Outcome::Token(completion.token)),
-        Landing::ChallengePage(orchestrator, _) => {
-            let clearance = orchestrator.clear(&session, completion).await?;
-            Ok(Outcome::Cleared(clearance))
+    let (orchestrator, embedding_page) = match landing {
+        Landing::Cleared(clearance) => return Ok(Outcome::Cleared(clearance)),
+        Landing::Site(embedding_page) => {
+            let session = start_widget(client, sink, page, &embedding_page).await?;
+            let completion = session.solve(&embedding_page, solve).await?;
+            return Ok(Outcome::Token(completion.token));
         }
-    }
+        Landing::ChallengePage(orchestrator, embedding_page) => (orchestrator, embedding_page),
+    };
+    let session = start_widget(client, sink, page, &embedding_page).await?;
+    let completion = session.solve(&embedding_page, solve).await?;
+    let clearance = orchestrator.clear(&session, completion).await?;
+    Ok(Outcome::Cleared(clearance))
 }
 
 /// Sends the first payload for the named widget, or the page's first widget if `expect` names
@@ -118,7 +121,10 @@ pub(crate) async fn send_first_payload(
     expect: Expect<'_>,
 ) -> Result<()> {
     let landing = land(client, sink, document, navigation, page, expect).await?;
-    start_widget(client, sink, page, landing.embedding_page()).await?;
+    let Some(embedding_page) = landing.embedding_page() else {
+        return Ok(());
+    };
+    start_widget(client, sink, page, embedding_page).await?;
     Ok(())
 }
 
@@ -128,12 +134,18 @@ enum Landing {
     Site(EmbeddingPage),
     /// A challenge page, whose orchestrator has rendered its widget.
     ChallengePage(Box<OrchestratorSession>, EmbeddingPage),
+    /// A precursor interstitial challenge page that cleared directly without a widget.
+    Cleared(Clearance),
 }
 
 impl Landing {
-    fn embedding_page(&self) -> &EmbeddingPage {
-        let (Self::Site(embedding_page) | Self::ChallengePage(_, embedding_page)) = self;
-        embedding_page
+    fn embedding_page(&self) -> Option<&EmbeddingPage> {
+        match self {
+            Self::Site(embedding_page) | Self::ChallengePage(_, embedding_page) => {
+                Some(embedding_page)
+            }
+            Self::Cleared(_) => None,
+        }
     }
 }
 
@@ -167,7 +179,7 @@ async fn land(
         "{} answered HTTP {status} with a challenge page; running its orchestrator",
         document.url
     ));
-    let (orchestrator, embedding_page) = challenge_page::begin(
+    let flow = challenge_page::begin(
         client,
         sink,
         page,
@@ -176,10 +188,12 @@ async fn land(
         document.referrer_policy,
     )
     .await?;
-    Ok(Landing::ChallengePage(
-        Box::new(orchestrator),
-        embedding_page,
-    ))
+    match flow {
+        ChallengeFlow::Widget(orchestrator, embedding_page) => {
+            Ok(Landing::ChallengePage(orchestrator, *embedding_page))
+        }
+        ChallengeFlow::Cleared(clearance) => Ok(Landing::Cleared(clearance)),
+    }
 }
 
 /// Starts the session of the widget rendered by `embedding_page` by sending its first payload.

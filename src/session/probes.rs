@@ -248,8 +248,12 @@ async fn echo_websocket(
         .unwrap_or(End::TimedOut);
     measured.elapsed_ms = performance_clock::epoch_ms() - started_ms;
     if let Some(mut socket) = socket {
-        // Ignore close errors because the result has already been recorded.
-        let _ = socket.send(Message::Close(None)).await;
+        // Ignore close errors or timeouts because the result has already been recorded.
+        let _ = time::timeout(
+            Duration::from_millis(websocket_echo::TIMEOUT_MS),
+            socket.send(Message::Close(None)),
+        )
+        .await;
     }
     Ok(measured)
 }

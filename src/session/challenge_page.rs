@@ -30,7 +30,7 @@ use crate::js::{JsValue, Payload, Window};
 use crate::resource_timing::{LoadTiming, Phases, ResourceMeasurement};
 use crate::script::Source;
 use crate::stage2::call_stack::{self, CaseOpcodes, ScriptPosition};
-use crate::stage2::challenge_page::{self, Form, Settled, WidgetProgram};
+use crate::stage2::challenge_page::{self, Form, PrecursorProgram, Settled, WidgetProgram};
 use crate::stage2::payload::{Environment, State};
 use crate::{embedding_page, performance_clock};
 
@@ -120,7 +120,13 @@ pub(super) fn render_sample(
     RenderSample::explicit(loader, loader_url, frames, engine)
 }
 
-/// Runs the orchestrator through widget creation and reconstructs the page around the widget.
+pub(crate) enum ChallengeFlow {
+    Widget(Box<OrchestratorSession>, Box<EmbeddingPage>),
+    Cleared(Clearance),
+}
+
+/// Runs the orchestrator through widget creation (or direct precursor clearance) and reconstructs
+/// the page around the widget.
 pub(crate) async fn begin(
     client: &BrowserClient,
     sink: &dyn Sink,
@@ -128,7 +134,7 @@ pub(crate) async fn begin(
     navigation: LoadTiming,
     challenge: ChallengePage,
     referrer_policy: ReferrerPolicy,
-) -> Result<(OrchestratorSession, EmbeddingPage)> {
+) -> Result<ChallengeFlow> {
     sink.save("page.html", challenge.html.as_bytes())?;
     let pacing = &page.orchestrator_pacing;
     let timer = Timer::start();
@@ -173,6 +179,23 @@ pub(crate) async fn begin(
     };
     let returned = channel.submit(&submission, Stage::Orchestrator).await?;
     let listing = source.disassemble(&returned.program)?;
+    if PrecursorProgram::is_precursor(&listing) {
+        let mut window = first.window;
+        window.extend(first.globals);
+        let clearance = run_precursor(
+            &channel,
+            &challenge,
+            &source,
+            &listing,
+            &first.state,
+            window,
+            &submission.plaintext,
+            returned.received_ms,
+            intervals.send,
+        )
+        .await?;
+        return Ok(ChallengeFlow::Cleared(clearance));
+    }
     let widget = WidgetProgram::recover(&listing).context("reading the widget program")?;
     let record_started_ms = returned.received_ms + i64::from(pacing.program_startup_ms);
 
@@ -247,7 +270,64 @@ pub(crate) async fn begin(
         post: returned.fetch,
         phases: page.resource_timing.phases,
     };
-    Ok((orchestrator, embedding_page))
+    Ok(ChallengeFlow::Widget(
+        Box::new(orchestrator),
+        Box::new(embedding_page),
+    ))
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn run_precursor(
+    channel: &Channel<'_>,
+    challenge: &ChallengePage,
+    source: &Source,
+    listing: &crate::vm::Listing,
+    first_state: &ScriptState,
+    mut window: Window,
+    input: &Payload,
+    received_ms: i64,
+    send_delay_ms: i64,
+) -> Result<Clearance> {
+    let options = &channel.request.options;
+    let precursor = PrecursorProgram::recover(listing).context("reading the precursor program")?;
+    let variant = options
+        .get("cFPWv")
+        .and_then(JsValue::as_str)
+        .unwrap_or("g");
+    let ray = channel.request.ray()?;
+    let script_url = challenge.url.join(&format!(
+        "/cdn-cgi/challenge-platform/h/{variant}{}{ray}",
+        precursor.script_path
+    ))?;
+    let precursor_js =
+        http::fetch_orchestrator(channel.client, &script_url, &challenge.url).await?;
+    channel.sink.save("precursor.js", precursor_js.as_bytes())?;
+    window.extend(precursor.window.clone());
+    let environment = Environment {
+        options,
+        window: &window,
+        calls: &Default::default(),
+    };
+    let state = State { environment, input };
+    let duration_ms = (performance_clock::epoch_ms() - received_ms).max(15);
+    let mut second_plaintext = precursor.payload(&state, duration_ms)?;
+    let send_at = performance_clock::epoch_ms() + send_delay_ms;
+    payload::append_send_time_at(&mut second_plaintext, first_state, options, send_at);
+    let second_submission = Submission {
+        plaintext: second_plaintext,
+        send_at,
+    };
+    let second_returned = channel.submit(&second_submission, Stage::Clearance).await?;
+    let clearance_listing = source.disassemble(&second_returned.program)?;
+    submit_clearance(
+        channel.client,
+        channel.sink,
+        challenge,
+        options,
+        &window,
+        &clearance_listing,
+    )
+    .await
 }
 
 impl OrchestratorSession {
@@ -299,40 +379,55 @@ impl OrchestratorSession {
         let submission = Submission { plaintext, send_at };
         let returned = channel.submit(&submission, Stage::Clearance).await?;
         let listing = self.source.disassemble(&returned.program)?;
-        let form = Form::recover(&listing).context("reading the clearance program")?;
-        let form = form.resolve(&options, &self.window, &self.challenge.url)?;
-        let saved = ClearanceFormJson {
-            action: form.action.as_str(),
-            fields: &form.fields,
-        };
-        sink.json("clearance-form.json", &saved)?;
-        // The form submission uses the restored page address as its referrer.
-        let referer = self
-            .challenge
-            .answered
-            .as_ref()
-            .unwrap_or(&self.challenge.url);
-        let cleared = http::submit_form(client, referer, &form.action, &form.fields).await?;
-        sink.save("cleared.html", cleared.html.as_bytes())?;
-        let challenged = ChallengePage::parse(&cleared.html, &cleared.url)?.is_some();
-        let cookies = client.cookies(&cleared.url);
-        let clearance = cookies
-            .iter()
-            .find(|cookie| cookie.name() == "cf_clearance")
-            .map(|cookie| cookie.value().to_owned());
-        let clearance = accept_clearance(cleared.status, challenged, clearance)?;
-        sink.progress(&format!(
-            "Cleared the challenge: {} answered HTTP {} with the page ({} bytes)",
-            cleared.url,
-            cleared.status,
-            cleared.html.len()
-        ));
-        Ok(Clearance {
-            clearance,
-            cookies,
-            page: cleared,
-        })
+        submit_clearance(
+            client,
+            sink,
+            &self.challenge,
+            &options,
+            &self.window,
+            &listing,
+        )
+        .await
     }
+}
+
+async fn submit_clearance(
+    client: &BrowserClient,
+    sink: &dyn Sink,
+    challenge: &ChallengePage,
+    options: &crate::js::Options,
+    window: &Window,
+    listing: &crate::vm::Listing,
+) -> Result<Clearance> {
+    let form = Form::recover(listing).context("reading the clearance program")?;
+    let form = form.resolve(options, window, &challenge.url)?;
+    let saved = ClearanceFormJson {
+        action: form.action.as_str(),
+        fields: &form.fields,
+    };
+    sink.json("clearance-form.json", &saved)?;
+    // The form submission uses the restored page address as its referrer.
+    let referer = challenge.answered.as_ref().unwrap_or(&challenge.url);
+    let cleared = http::submit_form(client, referer, &form.action, &form.fields).await?;
+    sink.save("cleared.html", cleared.html.as_bytes())?;
+    let challenged = ChallengePage::parse(&cleared.html, &cleared.url)?.is_some();
+    let cookies = client.cookies(&cleared.url);
+    let clearance = cookies
+        .iter()
+        .find(|cookie| cookie.name() == "cf_clearance")
+        .map(|cookie| cookie.value().to_owned());
+    let clearance = accept_clearance(cleared.status, challenged, clearance)?;
+    sink.progress(&format!(
+        "Cleared the challenge: {} answered HTTP {} with the page ({} bytes)",
+        cleared.url,
+        cleared.status,
+        cleared.html.len()
+    ));
+    Ok(Clearance {
+        clearance,
+        cookies,
+        page: cleared,
+    })
 }
 
 /// Decides whether the clearance form passed the challenge, from the response to the form:

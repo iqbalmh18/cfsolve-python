@@ -39,6 +39,21 @@ fn literal(value: JsValue) -> Expression {
     Expression::Literal { value }
 }
 
+fn ensure_all_published(layout: &Layout, label: &str) -> Result<()> {
+    ensure!(
+        layout.published.iter().all(|(_, value)| value.is_some()),
+        "{label} publishes a field only a browser computes"
+    );
+    Ok(())
+}
+
+fn base_record(template: &RecordTemplate) -> JsObject {
+    let mut record = JsObject::new();
+    record.insert(template.token_field.clone(), json!(template.token));
+    record.insert(template.input_field.clone(), template.input.clone());
+    record
+}
+
 /// Evaluates a program value using only orchestrator options and window globals.
 fn resolve(expression: &Expression, options: &Options, window: &Window) -> Result<Option<JsValue>> {
     let (calls, input) = (Window::new(), Payload::new());
@@ -51,6 +66,145 @@ fn resolve(expression: &Expression, options: &Options, window: &Window) -> Resul
         input: &input,
     };
     expression.evaluate(&state)
+}
+
+/// Payload sent after a `precursor_interstitial` orchestrator runs `precursor/main.js`.
+#[derive(Debug)]
+pub(crate) struct PrecursorProgram {
+    pub counter: String,
+    pub layout: Layout,
+    pub record: RecordTemplate,
+    pub script_path: String,
+    pub status_field: String,
+    pub error_field: String,
+    pub duration_field: String,
+    pub window: Window,
+}
+
+fn precursor_script_path(listing: &Listing) -> Option<String> {
+    listing
+        .instructions
+        .values()
+        .flat_map(|instruction| instruction.paths.iter())
+        .flat_map(|path| path.effects.iter())
+        .find_map(|effect| {
+            let mut found = None;
+            effect.visit_terms(&mut |term| {
+                if found.is_none()
+                    && let Term::Const(Constant::String(text)) = term
+                    && text.contains("/scripts/precursor/")
+                {
+                    found = Some(text.clone());
+                }
+            });
+            found
+        })
+}
+
+impl PrecursorProgram {
+    #[must_use]
+    pub(crate) fn is_precursor(listing: &Listing) -> bool {
+        precursor_script_path(listing).is_some()
+    }
+
+    pub(crate) fn recover(listing: &Listing) -> Result<Self> {
+        ensure!(
+            listing.failures.is_empty(),
+            "precursor program has undecoded instructions"
+        );
+        let index = Index::new(listing);
+        let Recovered {
+            pool,
+            counter,
+            layout,
+            record,
+            ..
+        } = payload::recover_unique(&index, "precursor program")?;
+        let reader = Reader {
+            index: &index,
+            pool,
+        };
+        let window = reader.window_literals();
+        let script_path =
+            precursor_script_path(listing).context("precursor program has no script path")?;
+        let stores = index.stores();
+        let duration_field = stores
+            .iter()
+            .find(|store| index.reads(store.pc, &store.value, &record.started_field))
+            .context("precursor program writes no duration")?
+            .key
+            .clone();
+        let status_store = stores
+            .iter()
+            .find(|store| {
+                challenge::is_hex_name(&store.key)
+                    && matches!(
+                        reader.origin(store.pc, &store.value),
+                        Some(Expression::Literal { value: JsValue::Number(n) }) if n == 1.0
+                    )
+            })
+            .context("precursor program writes no status")?;
+        let status_field = status_store.key.clone();
+        let error_field = stores
+            .iter()
+            .find(|store| {
+                store.pc > status_store.pc
+                    && challenge::is_hex_name(&store.key)
+                    && store.key != status_field
+                    && matches!(
+                        reader.origin(store.pc, &store.value),
+                        Some(Expression::Literal { value: JsValue::String(s) }) if s.is_empty()
+                    )
+            })
+            .context("precursor program writes no error field")?
+            .key
+            .clone();
+        Ok(Self {
+            counter,
+            layout,
+            record,
+            script_path,
+            status_field,
+            error_field,
+            duration_field,
+            window,
+        })
+    }
+
+    pub(crate) fn payload(&self, state: &State<'_>, duration_ms: i64) -> Result<Payload> {
+        ensure_all_published(&self.layout, "precursor program")?;
+        let mut record = base_record(&self.record);
+        record.insert(self.status_field.clone(), json!(1));
+        record.insert(self.error_field.clone(), json!(""));
+        record.insert(self.duration_field.clone(), json!(duration_ms));
+        let records = JsObject::from_iter([("1".to_owned(), JsValue::Object(record))]);
+        let mut payload = self.layout.assemble(
+            state,
+            &Document::default(),
+            records,
+            &self.counter,
+            JsObject::new(),
+            None,
+        )?;
+        let keys: Vec<String> = payload
+            .iter()
+            .filter_map(|(key, value)| {
+                if value.is_null() {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in keys {
+            if let Some(previous) = state.input.get(&key) {
+                payload.insert(key, previous.clone());
+            } else {
+                payload.shift_remove(&key);
+            }
+        }
+        Ok(payload)
+    }
 }
 
 /// Payload sent after the widget settles.
@@ -143,19 +297,11 @@ impl WidgetProgram {
     /// Builds the payload passed to the orchestrator sender after widget success, before sender
     /// fields are appended. `state` uses the orchestrator's first payload as input.
     pub(crate) fn payload(&self, state: &State<'_>, settled: &Settled) -> Result<Payload> {
-        ensure!(
-            self.layout
-                .published
-                .iter()
-                .all(|(_, value)| value.is_some()),
-            "widget program publishes a field only a browser computes"
-        );
+        ensure_all_published(&self.layout, "widget program")?;
         let outcome = &self.outcome;
         // Preserve first-write order: literals, state moved by the finishing function, callback
         // result, then closing timestamps. Clear the original start before sending.
-        let mut record = JsObject::new();
-        record.insert(self.record.token_field.clone(), json!(self.record.token));
-        record.insert(self.record.input_field.clone(), self.record.input.clone());
+        let mut record = base_record(&self.record);
         record.extend(outcome.finish.iter().cloned());
         record.insert(outcome.token.clone(), json!(settled.token));
         record.insert(outcome.status.clone(), json!(""));
@@ -553,4 +699,101 @@ pub(crate) struct ResolvedForm {
     pub action: Url,
     /// Each input's name and value, in order.
     pub fields: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::js::Options;
+    use crate::stage2::payload::Template;
+    use crate::vm::{Exit, Instruction, Path};
+
+    fn listing_with_string(text: &str) -> Listing {
+        let instruction = Instruction {
+            pc: 0,
+            key: 0,
+            opcode: 0,
+            paths: vec![Path {
+                conditions: Vec::new(),
+                effects: vec![Effect::Set(
+                    0,
+                    Term::Const(Constant::String(text.to_owned())),
+                )],
+                exit: Exit::Return,
+            }],
+        };
+        Listing {
+            instructions: BTreeMap::from([(0, instruction)]),
+            functions: Vec::new(),
+            failures: Vec::new(),
+            hidden: Vec::new(),
+            encoded: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn detects_precursor_programs_by_script_path() {
+        assert!(PrecursorProgram::is_precursor(&listing_with_string(
+            "/scripts/precursor/main.js"
+        )));
+        assert!(!PrecursorProgram::is_precursor(&listing_with_string(
+            "/scripts/turnstile/api.js"
+        )));
+    }
+
+    #[test]
+    fn precursor_payload_preserves_zero_from_input_and_omits_nulls() {
+        let program = PrecursorProgram {
+            counter: "cnt".to_owned(),
+            layout: Layout {
+                template: Template {
+                    fields: IndexMap::from([
+                        ("cnt".to_owned(), literal(json!(0))),
+                        ("keep_zero".to_owned(), literal(JsValue::Null)),
+                        ("drop_null".to_owned(), literal(JsValue::Null)),
+                        ("label".to_owned(), literal(json!("ok"))),
+                    ]),
+                },
+                published: Vec::new(),
+                footer: IndexMap::new(),
+                pending: None,
+                sent: IndexMap::new(),
+            },
+            record: RecordTemplate {
+                token_field: "tok".to_owned(),
+                token: "precursor-tok".to_owned(),
+                input_field: "inp".to_owned(),
+                input: json!("precursor-in"),
+                started_field: "started".to_owned(),
+            },
+            script_path: "/scripts/precursor/main.js".to_owned(),
+            status_field: "st".to_owned(),
+            error_field: "err".to_owned(),
+            duration_field: "dur".to_owned(),
+            window: Window::new(),
+        };
+        let options = Options::new();
+        let window = Window::new();
+        let calls = Window::new();
+        let mut input = Payload::new();
+        input.insert("cnt".to_owned(), json!(0));
+        input.insert("keep_zero".to_owned(), json!(0));
+        let state = State {
+            environment: Environment {
+                options: &options,
+                window: &window,
+                calls: &calls,
+            },
+            input: &input,
+        };
+
+        let payload = program.payload(&state, 42).unwrap();
+        assert_eq!(payload.get("cnt"), Some(&json!(1)));
+        assert_eq!(payload.get("keep_zero"), Some(&json!(0)));
+        assert!(!payload.contains_key("drop_null"));
+        assert_eq!(payload.get("label"), Some(&json!("ok")));
+        assert_eq!(payload["1"]["dur"], json!(42));
+        assert_eq!(payload["1"]["st"], json!(1));
+        assert_eq!(payload["1"]["err"], json!(""));
+    }
 }
