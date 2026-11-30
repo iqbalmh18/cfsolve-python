@@ -25,7 +25,7 @@ use crate::embedding_page::page::{Params, RenderedPage};
 use crate::embedding_page::render_sample::RenderSample;
 use crate::engine::{self, Engine, Lines};
 use crate::error::Refused;
-use crate::http::{self, BrowserClient, ReferrerPolicy, ScriptLoad};
+use crate::http::{self, BrowserClient, PageDocument, ReferrerPolicy, ScriptLoad};
 use crate::js::{JsValue, Payload, Window};
 use crate::resource_timing::{LoadTiming, Phases, ResourceMeasurement};
 use crate::script::Source;
@@ -120,9 +120,17 @@ pub(super) fn render_sample(
     RenderSample::explicit(loader, loader_url, frames, engine)
 }
 
+pub(crate) enum ClearanceOutcome {
+    Cleared(Clearance),
+    Challenged {
+        document: PageDocument,
+        navigation: LoadTiming,
+    },
+}
+
 pub(crate) enum ChallengeFlow {
     Widget(Box<OrchestratorSession>, Box<EmbeddingPage>),
-    Cleared(Clearance),
+    Cleared(ClearanceOutcome),
 }
 
 /// Runs the orchestrator through widget creation (or direct precursor clearance) and reconstructs
@@ -287,7 +295,7 @@ async fn run_precursor(
     input: &Payload,
     received_ms: i64,
     send_delay_ms: i64,
-) -> Result<Clearance> {
+) -> Result<ClearanceOutcome> {
     let options = &channel.request.options;
     let precursor = PrecursorProgram::recover(listing).context("reading the precursor program")?;
     let variant = options
@@ -337,7 +345,7 @@ impl OrchestratorSession {
         &self,
         widget: &WidgetSession<'_>,
         completion: Completion,
-    ) -> Result<Clearance> {
+    ) -> Result<ClearanceOutcome> {
         let (client, sink) = (widget.client, widget.sink);
         let settled = Settled {
             after_challenge: challenge_page::completion_extra(&completion.listing),
@@ -398,7 +406,7 @@ async fn submit_clearance(
     options: &crate::js::Options,
     window: &Window,
     listing: &crate::vm::Listing,
-) -> Result<Clearance> {
+) -> Result<ClearanceOutcome> {
     let form = Form::recover(listing).context("reading the clearance program")?;
     let form = form.resolve(options, window, &challenge.url)?;
     let saved = ClearanceFormJson {
@@ -408,26 +416,48 @@ async fn submit_clearance(
     sink.json("clearance-form.json", &saved)?;
     // The form submission uses the restored page address as its referrer.
     let referer = challenge.answered.as_ref().unwrap_or(&challenge.url);
+    let timer = Timer::start();
     let cleared = http::submit_form(client, referer, &form.action, &form.fields).await?;
+    let navigation = timer.overall(cleared.url.as_str(), cleared.html.len() as u64);
+    classify_clearance_response(client, sink, cleared, navigation)
+}
+
+/// Classifies the response to a clearance form submission: either a cleared page with
+/// `cf_clearance`, or a follow-up challenge page that should be solved in the same client.
+pub(crate) fn classify_clearance_response(
+    client: &BrowserClient,
+    sink: &dyn Sink,
+    cleared: PageDocument,
+    navigation: LoadTiming,
+) -> Result<ClearanceOutcome> {
     sink.save("cleared.html", cleared.html.as_bytes())?;
-    let challenged = ChallengePage::parse(&cleared.html, &cleared.url)?.is_some();
+    if ChallengePage::parse(&cleared.html, &cleared.url)?.is_some() {
+        sink.progress(&format!(
+            "Clearance form returned HTTP {} with another challenge page at {}",
+            cleared.status, cleared.url
+        ));
+        return Ok(ClearanceOutcome::Challenged {
+            document: cleared,
+            navigation,
+        });
+    }
     let cookies = client.cookies(&cleared.url);
     let clearance = cookies
         .iter()
         .find(|cookie| cookie.name() == "cf_clearance")
         .map(|cookie| cookie.value().to_owned());
-    let clearance = accept_clearance(cleared.status, challenged, clearance)?;
+    let clearance = accept_clearance(cleared.status, false, clearance)?;
     sink.progress(&format!(
         "Cleared the challenge: {} answered HTTP {} with the page ({} bytes)",
         cleared.url,
         cleared.status,
         cleared.html.len()
     ));
-    Ok(Clearance {
+    Ok(ClearanceOutcome::Cleared(Clearance {
         clearance,
         cookies,
         page: cleared,
-    })
+    }))
 }
 
 /// Decides whether the clearance form passed the challenge, from the response to the form:

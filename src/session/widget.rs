@@ -5,7 +5,7 @@ use serde::Serialize;
 use url::Url;
 use wreq::cookie::Cookie;
 
-use super::challenge_page::{self, ChallengeFlow, OrchestratorSession};
+use super::challenge_page::{self, ChallengeFlow, ClearanceOutcome, OrchestratorSession};
 use super::channel::{Channel, Origin, PostResult, Stage};
 use super::initial::{self, EmbeddingPage, Fetched, Merged};
 use super::timing::Timer;
@@ -81,32 +81,58 @@ pub(crate) async fn navigate(
     Ok((document, navigation))
 }
 
+/// Maximum number of chained challenge pages solved in one session.
+const MAX_CHALLENGE_CHAIN: usize = 4;
+
 /// Runs the named widget through completion, or uses the page's first widget if `expect` names
-/// none. For challenge pages, also runs the orchestrator and submits the clearance form.
+/// none. For challenge pages, also runs the orchestrator and submits the clearance form,
+/// chaining into follow-up challenge pages up to [`MAX_CHALLENGE_CHAIN`] attempts.
 /// Rejects unexpected page types before sending.
 pub(crate) async fn native(
     client: &BrowserClient,
     sink: &dyn Sink,
-    document: PageDocument,
-    navigation: LoadTiming,
+    mut document: PageDocument,
+    mut navigation: LoadTiming,
     page: &Page,
     expect: Expect<'_>,
     solve: &Solve,
 ) -> Result<Outcome> {
-    let landing = land(client, sink, document, navigation, page, expect).await?;
-    let (orchestrator, embedding_page) = match landing {
-        Landing::Cleared(clearance) => return Ok(Outcome::Cleared(clearance)),
-        Landing::Site(embedding_page) => {
-            let session = start_widget(client, sink, page, &embedding_page).await?;
-            let completion = session.solve(&embedding_page, solve).await?;
-            return Ok(Outcome::Token(completion.token));
+    for depth in 0..MAX_CHALLENGE_CHAIN {
+        let landing = land(client, sink, document, navigation, page, expect).await?;
+        let outcome = match landing {
+            Landing::Cleared(outcome) => outcome,
+            Landing::Site(embedding_page) => {
+                let session = start_widget(client, sink, page, &embedding_page).await?;
+                let completion = session.solve(&embedding_page, solve).await?;
+                return Ok(Outcome::Token(completion.token));
+            }
+            Landing::ChallengePage(orchestrator, embedding_page) => {
+                let session = start_widget(client, sink, page, &embedding_page).await?;
+                let completion = session.solve(&embedding_page, solve).await?;
+                orchestrator.clear(&session, completion).await?
+            }
+        };
+        match outcome {
+            ClearanceOutcome::Cleared(clearance) => return Ok(Outcome::Cleared(clearance)),
+            ClearanceOutcome::Challenged {
+                document: next_doc,
+                navigation: next_nav,
+            } => {
+                if depth + 1 >= MAX_CHALLENGE_CHAIN {
+                    bail!(Refused::new(
+                        Stage::Clearance,
+                        format!(
+                            "the clearance form returned HTTP {} without the page",
+                            next_doc.status
+                        ),
+                    ));
+                }
+                document = next_doc;
+                navigation = next_nav;
+            }
         }
-        Landing::ChallengePage(orchestrator, embedding_page) => (orchestrator, embedding_page),
-    };
-    let session = start_widget(client, sink, page, &embedding_page).await?;
-    let completion = session.solve(&embedding_page, solve).await?;
-    let clearance = orchestrator.clear(&session, completion).await?;
-    Ok(Outcome::Cleared(clearance))
+    }
+    unreachable!("loop exits via return or bail")
 }
 
 /// Sends the first payload for the named widget, or the page's first widget if `expect` names
@@ -134,8 +160,9 @@ enum Landing {
     Site(EmbeddingPage),
     /// A challenge page, whose orchestrator has rendered its widget.
     ChallengePage(Box<OrchestratorSession>, EmbeddingPage),
-    /// A precursor interstitial challenge page that cleared directly without a widget.
-    Cleared(Clearance),
+    /// A precursor interstitial challenge page that cleared directly without a widget, or
+    /// returned a follow-up challenge page.
+    Cleared(ClearanceOutcome),
 }
 
 impl Landing {

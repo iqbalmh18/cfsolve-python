@@ -148,7 +148,7 @@ impl BrowserClient {
 
     /// Creates a test browser using HTTP and the tracked iOS Safari 26 request profile.
     #[cfg(test)]
-    pub(super) fn from_http(http: Client) -> Self {
+    pub(crate) fn from_http(http: Client) -> Self {
         Self {
             http,
             jar: Arc::default(),

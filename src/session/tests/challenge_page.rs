@@ -109,6 +109,52 @@ fn the_clearance_form_passes_when_it_sets_the_cookie_whatever_the_pages_status()
     assert!(!refused(StatusCode::OK, false, None));
 }
 
+#[test]
+fn clearance_response_chains_into_follow_up_challenge_and_accepts_final_page() {
+    use crate::http::{BrowserClient, PageDocument};
+    use crate::session::Discard;
+    use crate::session::challenge_page::ClearanceOutcome;
+
+    let url = Url::parse("https://example.com/search?q=test").expect("valid URL");
+    let client = BrowserClient::from_http(wreq::Client::new());
+    client.add_cookie("cf_clearance=stage1-tok; Path=/", &url);
+
+    let follow_up_html = r#"<html><head><title>Just a moment...</title></head><body><script>(function(){window._cf_chl_opt={cH:'tok',cRay:'ray',cUPMDTk:"/search?q=test&__cf_chl_tk=ans"};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/h/g/orchestrate/precursor_interstitial/v1?ray=ray';history.replaceState(null,null,"/search?q=test&__cf_chl_rt_tk=load"+window._cf_chl_opt.cOgUHash);document.head.appendChild(a);}());</script></body></html>"#;
+    let doc1 = PageDocument::new(
+        url.clone(),
+        StatusCode::FORBIDDEN,
+        follow_up_html.to_owned(),
+        None,
+    );
+    let nav1 = fetch(url.as_str(), 0, 50.0);
+    let outcome1 = challenge_page::classify_clearance_response(&client, &Discard, doc1, nav1)
+        .expect("follow-up challenge should yield Challenged");
+    match outcome1 {
+        ClearanceOutcome::Challenged { document, .. } => {
+            assert_eq!(document.status, StatusCode::FORBIDDEN);
+        }
+        ClearanceOutcome::Cleared(_) => panic!("expected Challenged, got Cleared"),
+    }
+
+    client.add_cookie("cf_clearance=stage2-tok; Path=/", &url);
+    let doc2 = PageDocument::new(
+        url.clone(),
+        StatusCode::OK,
+        "<html><body>ok</body></html>".to_owned(),
+        None,
+    );
+    let nav2 = fetch(url.as_str(), 100, 40.0);
+    let outcome2 = challenge_page::classify_clearance_response(&client, &Discard, doc2, nav2)
+        .expect("final page with cf_clearance should yield Cleared");
+    match outcome2 {
+        ClearanceOutcome::Cleared(cleared) => {
+            assert_eq!(cleared.clearance, "stage2-tok");
+            assert_eq!(cleared.page.status, StatusCode::OK);
+        }
+        ClearanceOutcome::Challenged { .. } => panic!("expected Cleared, got Challenged"),
+    }
+}
+
 /// Rebuilds the loader's render stack from a challenge-page capture named by
 /// `CFSOLVE_CHALLENGE_CAPTURE` and compares it with the stack the browser reported. The
 /// directory holds `page-url.txt`, `page.html`, `orchestrator.js`, the orchestrator's first
