@@ -41,7 +41,7 @@ Compared to the upstream Rust-only repository, this fork focuses on Python usabi
 ## What's New
 
 - **Native Python `asyncio` API**: `Browser`, `Options`, `Widget`, `FetchedPage`, `Outcome`, `Clearance`, `Cookie`, `PageDocument`, `SinkProtocol`, and typed `CfSolveError` exceptions.
-- **Precursor interstitial support**: Added support for `precursor_interstitial` challenge pages returning `cf_clearance`.
+- **Precursor interstitial & chained challenge support**: Added support for `precursor_interstitial` challenge pages and chained challenges (where a clearance form submission returns a follow-up challenge page, up to 4 hops in the same cookie jar) returning `cf_clearance`.
 - **Hardening & regression tests**: Bounded WebSocket probe close timeouts, improved challenge script handling, and an offline + async cancellation test suite in Python.
 
 ---
