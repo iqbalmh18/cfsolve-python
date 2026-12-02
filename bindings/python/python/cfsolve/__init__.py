@@ -1,9 +1,12 @@
 from enum import Enum
-from typing import Protocol
+import json
+from os import PathLike
+from typing import Any, Protocol
 
 from ._native import (
     BlockedError,
     Browser,
+    CaptureProxy,
     CfSolveError,
     ChallengedError,
     Clearance,
@@ -19,6 +22,7 @@ from ._native import (
     SinkError,
     UnsupportedError,
     Widget,
+    generate_profile as _generate_profile,
 )
 
 
@@ -32,9 +36,20 @@ class SinkProtocol(Protocol):
     def progress(self, message: str) -> None: ...
 
 
+def generate_profile(
+    capture_dir: str | PathLike[str],
+    output_path: str | PathLike[str] | None = None,
+    base_profile: str | dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build and validate a `(profile, answers)` pair from a capture directory."""
+    profile_json, answers_json = _generate_profile(capture_dir, output_path, base_profile)
+    return json.loads(profile_json), json.loads(answers_json)
+
+
 __all__ = [
     "BlockedError",
     "Browser",
+    "CaptureProxy",
     "CfSolveError",
     "ChallengedError",
     "Clearance",
@@ -52,4 +67,5 @@ __all__ = [
     "SinkProtocol",
     "UnsupportedError",
     "Widget",
+    "generate_profile",
 ]

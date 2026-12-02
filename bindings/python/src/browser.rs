@@ -18,27 +18,31 @@ pub struct PyBrowser {
     inner: Arc<cfsolve::Browser>,
 }
 
+pub(crate) fn builtin_profile_path(py: Python<'_>, profile: &str) -> PyResult<PathBuf> {
+    if profile.is_empty()
+        || profile.contains('/')
+        || profile.contains('\\')
+        || profile.contains("..")
+    {
+        return Err(ConfigError::new_err(format!(
+            "unknown profile: {profile:?}"
+        )));
+    }
+    let pkg_file: PathBuf = py.import("cfsolve")?.getattr("__file__")?.extract()?;
+    let Some(pkg_dir) = pkg_file.parent() else {
+        return Err(ConfigError::new_err(
+            "could not locate cfsolve package directory",
+        ));
+    };
+    Ok(pkg_dir.join("profiles").join(format!("{profile}.json")))
+}
+
 #[pymethods]
 impl PyBrowser {
     #[classmethod]
     #[pyo3(signature = (profile="safari-26-ios"))]
     pub fn impersonate(_cls: &Bound<'_, PyType>, py: Python<'_>, profile: &str) -> PyResult<Self> {
-        if profile.is_empty()
-            || profile.contains('/')
-            || profile.contains('\\')
-            || profile.contains("..")
-        {
-            return Err(ConfigError::new_err(format!(
-                "unknown profile: {profile:?}"
-            )));
-        }
-        let pkg_file: PathBuf = py.import("cfsolve")?.getattr("__file__")?.extract()?;
-        let Some(pkg_dir) = pkg_file.parent() else {
-            return Err(ConfigError::new_err(
-                "could not locate cfsolve package directory",
-            ));
-        };
-        let path = pkg_dir.join("profiles").join(format!("{profile}.json"));
+        let path = builtin_profile_path(py, profile)?;
         let browser = py
             .detach(|| cfsolve::Browser::read(&path))
             .map_err(|err| to_py_err(py, err))?;
@@ -154,7 +158,7 @@ impl PyBrowser {
     }
 }
 
-fn parse_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     label: &str,

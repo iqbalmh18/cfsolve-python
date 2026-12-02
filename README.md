@@ -227,8 +227,58 @@ async def fetch_with_clearance(url: str) -> tuple[str, dict[str, str]]:
         return html, {}
 ```
 
+### 6. Capture & Use a Custom Browser Profile (`CaptureProxy` + `generate_profile`)
+
+You can record a real browser session through `CaptureProxy`, build a validated profile + `answers.json` with `generate_profile`, and load it dynamically with `Browser.read(...)` or `Browser.from_json(...)`:
+
+```python
+import asyncio
+import logging
+import cfsolve
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+log = logging.getLogger("cfsolve.capture")
+
+
+async def main() -> None:
+    # 1. Start the MITM capture proxy and browse the target through it (2-3 loads recommended)
+    async with await cfsolve.CaptureProxy.start(
+        out_dir="./captures",
+        sites=["zerocaptcha.io"],
+        listen="127.0.0.1:8888",
+        ca_dir="./ca",  # optional; auto-generates & reuses CA cert/key
+    ) as proxy:
+        log.info("Capture proxy listening on %s (CA: ./ca/ca-cert.pem)", proxy.address)
+        await asyncio.to_thread(input, "Open target in browser via proxy, then press Enter...")
+
+    # 2. Generate and validate the profile + answers from the captured sessions
+    profile, answers = cfsolve.generate_profile(
+        "./captures",
+        output_path="./my-profile.json",
+        base_profile=cfsolve.Profile.CHROME_149_LINUX,
+    )
+
+    # 3a. Use directly from memory:
+    browser = cfsolve.Browser.from_json(profile, answers=answers)
+    # 3b. Or load the saved file later without re-capturing:
+    # browser = cfsolve.Browser.read("./my-profile.json")
+
+    outcome = await browser.solve("https://zerocaptcha.io/captcha-test/cloudflare-turnstile-managed")
+    log.info("Solved: %s", outcome.kind)
+
+
+asyncio.run(main())
+```
+
+> [!TIP]
+> Launch Chrome/Chromium against the proxy in another terminal:
+> ```bash
+> google-chrome --proxy-server="http://127.0.0.1:8888" --user-data-dir=/tmp/cf-cap-chrome --ignore-certificate-errors "https://zerocaptcha.io/captcha-test/cloudflare-turnstile-managed"
+> ```
+> When `ca_dir` is provided, `CaptureProxy` automatically generates and reuses `ca-cert.der`, `ca-key.der`, and `ca-cert.pem` (also served at `http://proxy.ca/ssl` or `proxy.ca_pem`). The CA is only used during capture, not when solving with `Browser.read` / `Browser.from_json`.
+
 > [!IMPORTANT]
-> `Browser.solve_turnstile`, `Browser.clear`, `Browser.clear_fetched`, and `Browser.solve` return an `asyncio.Future`. Await them directly or pass them to `asyncio.gather(...)`. Do **not** pass them directly to `asyncio.create_task(...)` (which expects a coroutine); wrap the `await` in an `async def` function if you need a `Task`.
+> `Browser.solve_turnstile`, `Browser.clear`, `Browser.clear_fetched`, `Browser.solve`, `CaptureProxy.start`, and `proxy.stop` return an `asyncio.Future`. Await them directly or pass them to `asyncio.gather(...)`. Do **not** pass them directly to `asyncio.create_task(...)` (which expects a coroutine); wrap the `await` in an `async def` function if you need a `Task`.
 
 ---
 
@@ -245,6 +295,13 @@ async def fetch_with_clearance(url: str) -> tuple[str, dict[str, str]]:
 | `browser.solve_turnstile(url, page_source="navigate", html=None, referrer_policy=None, widget=None, options=None)` | Solve a Turnstile widget (`page_source`: `"navigate"`, `"html"`, or `"blank"`). | `Future[str]` |
 | `browser.clear(url, options=None)` | Fetch and clear a Cloudflare challenge page. | `Future[Clearance]` |
 | `browser.clear_fetched(page, options=None)` | Clear a challenge page from a pre-fetched `FetchedPage`. | `Future[Clearance]` |
+
+### Profile Capture & Generation
+
+| Symbol | Description | Return Type |
+| --- | --- | --- |
+| `CaptureProxy.start(out_dir, sites=None, listen="127.0.0.1:0", ca_dir=None, upstream_proxy=None, base_profile=None)` | Start a local MITM capture proxy (`address`, `out_dir`, `ca_pem`, `stop()`, `async with`). | `Future[CaptureProxy]` |
+| `generate_profile(capture_dir, output_path=None, base_profile=None)` | Build and validate `(profile, answers)` from a capture directory; optionally write `<stem>.json` and `<stem>/answers.json`. | `tuple[dict, dict]` |
 
 ### Data & Configuration Types
 

@@ -107,8 +107,7 @@ pub(crate) fn measure(
     performance_ms: f64,
     engine: Engine,
 ) -> Measurement {
-    let is_primary = engine == Engine::WebKit;
-    let pointer_id = if is_primary {
+    let pointer_id = if engine == Engine::WebKit {
         // WebKit's tap reports a primary pointer with a negative 32-bit id.
         let mut bytes = [0; 4];
         getrandom::fill(&mut bytes).expect("drawing a pointer id");
@@ -140,7 +139,7 @@ pub(crate) fn measure(
         "bubbles":true, "button":0, "buttons":0, "cancelable":true,
         "clientX":client_x, "clientY":client_y, "composed":true, "ctrlKey":false,
         "defaultPrevented":false, "detail":1, "eventPhase":2, "height":1,
-        "isPrimary":is_primary, "isTrusted":true, "layerX":(client_x-x).floor(), "layerY":(client_y-y).floor(),
+        "isPrimary":true, "isTrusted":true, "layerX":(client_x-x).floor(), "layerY":(client_y-y).floor(),
     }));
     event.extend(object(json!({
         "movementX":0, "movementY":0, "metaKey":false,

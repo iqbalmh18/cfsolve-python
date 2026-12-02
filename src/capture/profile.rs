@@ -13,6 +13,8 @@
 mod headers;
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -22,6 +24,7 @@ use url::Url;
 use self::headers::Headers;
 use super::CHALLENGE_HOST;
 use super::recorded::{CapturedSession, Recording};
+use crate::Browser;
 use crate::challenge::merge::OptionSource;
 use crate::challenge::payload::Field;
 use crate::challenge::program::PreparedSession;
@@ -34,7 +37,9 @@ use crate::stage2::analysis;
 use crate::stage2::benchmark::WorkerCosts;
 use crate::stage2::probes::ice;
 use crate::stage2::probes::media::Measurement;
+use crate::stage2::reference;
 use crate::stage2::registry::{Kind, Operation};
+use crate::stage2::replay::Answers;
 
 /// Updates measured profile values from `recordings`. Returns notes about the sources used and data
 /// skipped. Other profile values stay unchanged.
@@ -136,6 +141,10 @@ struct Reported {
     /// Loader timestamps from challenge pages, whose orchestrator renders once its first
     /// response arrives.
     challenge_page_timelines: Vec<Timeline>,
+    worker_fetch_rejected: Option<bool>,
+    saw_network_info: bool,
+    connection: Option<JsObject>,
+    navigator: Option<JsObject>,
 }
 
 impl Reported {
@@ -255,6 +264,53 @@ impl Reported {
                         Err(error) => problems.push(error.context("reading the media probe")),
                     }
                 }
+                Operation::WorkerFetch { .. } if self.worker_fetch_rejected.is_none() => {
+                    let mut observed = record.clone();
+                    plan.vocabulary()
+                        .rewrite_to_reference(probe.position(), &mut observed);
+                    if let Some(status) = observed
+                        .get(reference::WORKER_FETCH_STATUS)
+                        .and_then(JsValue::as_str)
+                    {
+                        self.worker_fetch_rejected = Some(status == "fetch_error");
+                    }
+                }
+                Operation::NetworkInformation(fields) if !self.saw_network_info => {
+                    self.saw_network_info = true;
+                    let mut observed = record.clone();
+                    plan.vocabulary()
+                        .rewrite_to_reference(probe.position(), &mut observed);
+                    let mut conn = JsObject::new();
+                    for (output_name, prop_name) in &fields.properties {
+                        if let Some(value) = observed.get(output_name).or_else(|| record.get(output_name))
+                            && !value.is_null()
+                        {
+                            conn.insert(prop_name.clone(), value.clone());
+                        }
+                    }
+                    if !conn.is_empty() {
+                        self.connection = Some(conn);
+                    }
+                }
+                Operation::WorkerNavigator(fields) if self.navigator.is_none() => {
+                    let mut observed = record.clone();
+                    plan.vocabulary()
+                        .rewrite_to_reference(probe.position(), &mut observed);
+                    if let Some(nav_obj) = observed
+                        .get(reference::WORKER_NAVIGATOR_RESULT)
+                        .and_then(JsValue::as_object)
+                    {
+                        let mut nav = JsObject::new();
+                        for (output_name, prop_name) in &fields.properties {
+                            if let Some(value) = nav_obj.get(output_name) {
+                                nav.insert(prop_name.clone(), value.clone());
+                            }
+                        }
+                        if !nav.is_empty() {
+                            self.navigator = Some(nav);
+                        }
+                    }
+                }
                 _ => {}
             }
             // The solver measures its own benchmark's duration.
@@ -363,6 +419,37 @@ impl Reported {
             );
             filled(pointer, json(timelines.get(count / 2))?, &source)?;
         }
+
+        let facts = section(profile, "/second/facts")?
+            .as_object_mut()
+            .context("the profile's second.facts is not an object")?;
+        if let Some(rejected) = self.worker_fetch_rejected {
+            facts.insert("worker_fetch_rejected".into(), Value::Bool(rejected));
+            notes.push(format!("second.facts.worker_fetch_rejected: {rejected}"));
+        }
+        let mut effective_type_override = None;
+        if let Some(conn) = self.connection {
+            if let Some(JsValue::String(effective)) = conn.get("effectiveType") {
+                effective_type_override = Some(effective.clone());
+            }
+            facts.insert("connection".into(), serde_json::to_value(conn)?);
+            notes.push("second.facts.connection: from NetworkInformation probe".into());
+        } else if self.saw_network_info {
+            facts.remove("connection");
+            notes.push("second.facts.connection: omitted (all null in capture)".into());
+        }
+        if let Some(nav) = self.navigator {
+            facts.insert("navigator".into(), serde_json::to_value(nav)?);
+            notes.push("second.facts.navigator: from WorkerNavigator probe".into());
+        }
+        if let Some(effective) = effective_type_override
+            && let Some(image) = profile
+                .pointer_mut("/second/image")
+                .and_then(Value::as_object_mut)
+        {
+            image.insert("effective_type".into(), Value::String(effective));
+            notes.push("second.image.effective_type: matched connection.effectiveType".into());
+        }
         Ok(())
     }
 }
@@ -427,4 +514,70 @@ fn median(mut values: Vec<i64>) -> Option<i64> {
 /// zero.
 fn unsigned(duration: i64) -> u32 {
     u32::try_from(duration.max(0)).unwrap_or(u32::MAX)
+}
+
+/// A generated device profile and its stored probe answers, validated for use with [`Browser`].
+pub struct GeneratedProfile {
+    pub profile: Value,
+    pub answers: Answers,
+    pub notes: Vec<String>,
+}
+
+impl GeneratedProfile {
+    /// Writes the profile JSON to `output_path` and its answers to `<stem>/answers.json` beside it.
+    pub fn write(&self, output_path: impl AsRef<Path>) -> Result<()> {
+        let output_path = output_path.as_ref();
+        let stem = output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .context("output profile path must have a valid UTF-8 file name")?;
+        let parent = output_path.parent().unwrap_or_else(|| Path::new(""));
+        let answers_rel = format!("{stem}/answers.json");
+        let answers_path = parent.join(&answers_rel);
+        if let Some(dir) = answers_path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()))?;
+        }
+        fs::write(&answers_path, serde_json::to_vec_pretty(&self.answers)?)
+            .with_context(|| format!("writing {}", answers_path.display()))?;
+
+        let mut profile = self.profile.clone();
+        let obj = profile
+            .as_object_mut()
+            .context("generated profile is not an object")?;
+        obj.insert("answers".into(), Value::String(answers_rel));
+        obj.remove("challenge_page_answers");
+        fs::write(output_path, serde_json::to_vec_pretty(&profile)?)
+            .with_context(|| format!("writing {}", output_path.display()))?;
+        Ok(())
+    }
+}
+
+/// Builds and validates a complete device profile + answers from a capture directory and a base
+/// template profile (used for unmeasured settings like TLS/HTTP2 and viewport layout).
+pub fn generate(capture_dir: impl AsRef<Path>, mut base_profile: Value) -> Result<GeneratedProfile> {
+    let recording = Recording::read(capture_dir.as_ref())?;
+    let notes = fill(&mut base_profile, std::slice::from_ref(&recording))?;
+    let answers = recording
+        .sessions
+        .iter()
+        .find_map(|(_, session)| {
+            let payload = session.probe_payload().ok()?;
+            let source = session.source().ok()?;
+            let program = session.program().ok()?;
+            Some(Answers::capture(&source, &program, payload))
+        })
+        .context("no session in the capture directory has a complete probe payload")??;
+
+    let validated_answers: Answers = serde_json::from_value(serde_json::to_value(&answers)?)?;
+    Browser::try_new(base_profile.clone(), Some(validated_answers), None)
+        .context("validating the generated profile")?;
+
+    Ok(GeneratedProfile {
+        profile: base_profile,
+        answers,
+        notes,
+    })
 }

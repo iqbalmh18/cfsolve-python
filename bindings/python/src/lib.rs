@@ -1,4 +1,5 @@
 mod browser;
+mod capture;
 mod constants;
 mod convert;
 mod errors;
@@ -9,6 +10,7 @@ mod types;
 use pyo3::prelude::*;
 
 use crate::browser::PyBrowser;
+use crate::capture::{PyCaptureProxy, generate_profile};
 use crate::errors::{
     BlockedError, CfSolveError, ChallengedError, ConfigError, NetworkError, NotChallengedError,
     RejectedError, SinkError, UnsupportedError,
@@ -20,6 +22,7 @@ use crate::types::{
 #[pymodule]
 fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyBrowser>()?;
+    module.add_class::<PyCaptureProxy>()?;
     module.add_class::<PyOptions>()?;
     module.add_class::<PyWidget>()?;
     module.add_class::<PyFetchedPage>()?;
@@ -27,6 +30,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyPageDocument>()?;
     module.add_class::<PyClearance>()?;
     module.add_class::<PyOutcome>()?;
+    module.add_function(wrap_pyfunction!(generate_profile, module)?)?;
 
     module.add("CfSolveError", py.get_type::<CfSolveError>())?;
     module.add("ConfigError", py.get_type::<ConfigError>())?;

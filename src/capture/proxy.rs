@@ -107,12 +107,38 @@ impl CaptureProxy {
     /// proxy skips the wait and writes the logs at once, because Windows ends the process a few
     /// seconds later.
     pub async fn run(self) -> Result<()> {
-        let proxy = Arc::new(self);
-        let listener = TcpListener::bind(proxy.config.listen)
+        let listen = self.config.listen;
+        let listener = TcpListener::bind(listen)
             .await
-            .with_context(|| format!("binding {}", proxy.config.listen))?;
-        eprintln!("capture-proxy listening on {}", proxy.config.listen);
+            .with_context(|| format!("binding {listen}"))?;
+        eprintln!("capture-proxy listening on {listen}");
         let mut shutdown = pin!(shutdown_requested());
+        self.serve_loop(listener, &mut shutdown, true).await
+    }
+
+    /// Serves an already-bound `listener` until `stop` resolves, then finishes extractions and
+    /// writes session and traffic logs.
+    pub async fn serve_until<F>(self, listener: TcpListener, stop: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let mut stop = pin!(async move {
+            stop.await;
+            Stop::Asked
+        });
+        self.serve_loop(listener, &mut stop, false).await
+    }
+
+    async fn serve_loop<F>(
+        self,
+        listener: TcpListener,
+        shutdown: &mut std::pin::Pin<&mut F>,
+        allow_ctrl_c_skip: bool,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = Stop>,
+    {
+        let proxy = Arc::new(self);
         let stop = loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -126,14 +152,18 @@ impl CaptureProxy {
                     }
                     Err(error) => eprintln!("accepting a client: {error}"),
                 },
-                stop = &mut shutdown => break stop,
+                stop = &mut *shutdown => break stop,
             }
         };
         if stop == Stop::Asked {
-            eprintln!("shutting down; finishing the session extractions (Ctrl-C again to skip)");
-            tokio::select! {
-                () = proxy.sessions.finish_extractions() => {}
-                _ = shutdown_requested() => eprintln!("skipped the unfinished extractions"),
+            if allow_ctrl_c_skip {
+                eprintln!("shutting down; finishing the session extractions (Ctrl-C again to skip)");
+                tokio::select! {
+                    () = proxy.sessions.finish_extractions() => {}
+                    _ = shutdown_requested() => eprintln!("skipped the unfinished extractions"),
+                }
+            } else {
+                proxy.sessions.finish_extractions().await;
             }
         } else {
             eprintln!("the console is closing; skipped the unfinished extractions");
