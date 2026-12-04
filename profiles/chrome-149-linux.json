@@ -262,7 +262,7 @@
       "request": 0,
       "response": 0.9
     },
-    "sizes_exposed": false
+    "sizes_exposed": true
   },
   "second": {
     "facts": {

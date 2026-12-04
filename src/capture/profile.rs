@@ -35,6 +35,7 @@ use crate::js::{self, JsObject, JsValue, Payload};
 use crate::script::Source;
 use crate::stage2::analysis;
 use crate::stage2::benchmark::WorkerCosts;
+use crate::stage2::interaction::{self, click};
 use crate::stage2::probes::ice;
 use crate::stage2::probes::media::Measurement;
 use crate::stage2::reference;
@@ -145,6 +146,15 @@ struct Reported {
     saw_network_info: bool,
     connection: Option<JsObject>,
     navigator: Option<JsObject>,
+    interaction: Option<InteractionObservation>,
+}
+
+struct InteractionObservation {
+    checkbox: Value,
+    width: Option<u32>,
+    height: Option<u32>,
+    device_pixel_ratio: Option<f64>,
+    touch: Option<bool>,
 }
 
 impl Reported {
@@ -162,7 +172,75 @@ impl Reported {
         if let Err(error) = self.read_records(recording, session, &source, &mut problems) {
             problems.push(error.context("reading the probe records"));
         }
+        if self.interaction.is_none()
+            && let Err(error) = self.read_interaction(session, &source)
+        {
+            problems.push(error.context("reading the interaction record"));
+        }
         problems
+    }
+
+    /// Extracts checkbox bounds and viewport flags when a session includes an interaction POST.
+    fn read_interaction(&mut self, session: &CapturedSession, source: &Source) -> Result<()> {
+        let programs = session.programs()?;
+        let Some(checkbox_program) = programs.get(1) else {
+            return Ok(());
+        };
+        let Some(payload) = session.last_payload() else {
+            return Ok(());
+        };
+        let listing = source.disassemble(checkbox_program)?;
+        let plan = interaction::recover(&listing)?;
+        let Some(counter) = payload.get(&plan.counter).and_then(JsValue::as_u64) else {
+            return Ok(());
+        };
+        let Some(record) = payload.get(&counter.to_string()).and_then(JsValue::as_object) else {
+            return Ok(());
+        };
+        let Some(click_obj) = record.get(&plan.click.output).and_then(JsValue::as_object) else {
+            return Ok(());
+        };
+        let num = |src: click::Source, prop: &str| -> Option<f64> {
+            let (key, _) = plan
+                .click
+                .fields
+                .iter()
+                .find(|(_, read)| read.source == src && read.property == prop)?;
+            let val = click_obj.get(key)?;
+            val.as_f64().or_else(|| val.as_str()?.parse::<f64>().ok())
+        };
+        let (Some(x), Some(y), Some(width), Some(height)) = (
+            num(click::Source::Rect, "x"),
+            num(click::Source::Rect, "y"),
+            num(click::Source::Rect, "width"),
+            num(click::Source::Rect, "height"),
+        ) else {
+            return Ok(());
+        };
+        let touch = plan
+            .click
+            .fields
+            .iter()
+            .find(|(_, read)| read.source == click::Source::Derived && read.property == "is_touch")
+            .and_then(|(key, _)| click_obj.get(key))
+            .and_then(|val| match val {
+                JsValue::Bool(b) => Some(*b),
+                JsValue::String(s) => s.parse::<bool>().ok(),
+                _ => None,
+            });
+        self.interaction = Some(InteractionObservation {
+            checkbox: serde_json::json!({
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+            }),
+            width: num(click::Source::Window, "innerWidth").map(|v| v.round() as u32),
+            height: num(click::Source::Window, "innerHeight").map(|v| v.round() as u32),
+            device_pixel_ratio: num(click::Source::Window, "devicePixelRatio"),
+            touch,
+        });
+        Ok(())
     }
 
     /// Collects first-payload intervals and the loader timestamps passed from the site to the
@@ -425,7 +503,15 @@ impl Reported {
             .context("the profile's second.facts is not an object")?;
         if let Some(rejected) = self.worker_fetch_rejected {
             facts.insert("worker_fetch_rejected".into(), Value::Bool(rejected));
-            notes.push(format!("second.facts.worker_fetch_rejected: {rejected}"));
+            if rejected {
+                notes.push(
+                    "second.facts.worker_fetch_rejected: true (WorkerFetch failed during capture; \
+                     override to false if your solving network can reach challenges.cloudflare.com)"
+                        .into(),
+                );
+            } else {
+                notes.push("second.facts.worker_fetch_rejected: false".into());
+            }
         }
         let mut effective_type_override = None;
         if let Some(conn) = self.connection {
@@ -449,6 +535,26 @@ impl Reported {
         {
             image.insert("effective_type".into(), Value::String(effective));
             notes.push("second.image.effective_type: matched connection.effectiveType".into());
+        }
+        if let Some(obs) = self.interaction
+            && let Some(inter) = profile
+                .pointer_mut("/interaction")
+                .and_then(Value::as_object_mut)
+        {
+            inter.insert("checkbox".into(), obs.checkbox);
+            if let Some(w) = obs.width {
+                inter.insert("width".into(), Value::from(w));
+            }
+            if let Some(h) = obs.height {
+                inter.insert("height".into(), Value::from(h));
+            }
+            if let Some(dpr) = obs.device_pixel_ratio {
+                inter.insert("device_pixel_ratio".into(), Value::from(dpr));
+            }
+            if let Some(touch) = obs.touch {
+                inter.insert("touch".into(), Value::from(touch));
+            }
+            notes.push("interaction: checkbox and viewport metrics from interaction POST".into());
         }
         Ok(())
     }
@@ -557,9 +663,23 @@ impl GeneratedProfile {
 
 /// Builds and validates a complete device profile + answers from a capture directory and a base
 /// template profile (used for unmeasured settings like TLS/HTTP2 and viewport layout).
-pub fn generate(capture_dir: impl AsRef<Path>, mut base_profile: Value) -> Result<GeneratedProfile> {
+pub fn generate(
+    capture_dir: impl AsRef<Path>,
+    mut base_profile: Value,
+    worker_fetch_rejected: Option<bool>,
+) -> Result<GeneratedProfile> {
     let recording = Recording::read(capture_dir.as_ref())?;
-    let notes = fill(&mut base_profile, std::slice::from_ref(&recording))?;
+    let mut notes = fill(&mut base_profile, std::slice::from_ref(&recording))?;
+    if let Some(rejected) = worker_fetch_rejected
+        && let Some(facts) = base_profile
+            .pointer_mut("/second/facts")
+            .and_then(Value::as_object_mut)
+    {
+        facts.insert("worker_fetch_rejected".into(), Value::Bool(rejected));
+        notes.push(format!(
+            "second.facts.worker_fetch_rejected: overridden to {rejected}"
+        ));
+    }
     let answers = recording
         .sessions
         .iter()

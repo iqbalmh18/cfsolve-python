@@ -99,13 +99,36 @@ impl Measurement {
     }
 }
 
-/// Measures a click on the center of `viewport`'s checkbox at `performance_ms`, and reads the
-/// stylesheets of the iframe's `html`.
+/// Measures a click on a randomized point inside `viewport`'s checkbox at `performance_ms`, and
+/// reads the stylesheets of the iframe's `html`.
 pub(crate) fn measure(
     viewport: &Viewport,
     html: &str,
     performance_ms: f64,
     engine: Engine,
+) -> Measurement {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("drawing click offsets");
+    let u = 0.25 + (f64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap())) / f64::from(u32::MAX)) * 0.5;
+    let v = 0.25 + (f64::from(u32::from_le_bytes(bytes[4..].try_into().unwrap())) / f64::from(u32::MAX)) * 0.5;
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = viewport.checkbox;
+    let client_x = (x + width * u).trunc();
+    let client_y = (y + height * v).trunc();
+    measure_at(viewport, html, performance_ms, engine, (client_x, client_y))
+}
+
+/// Measures a click at `(client_x, client_y)` inside `viewport`'s checkbox at `performance_ms`.
+pub(crate) fn measure_at(
+    viewport: &Viewport,
+    html: &str,
+    performance_ms: f64,
+    engine: Engine,
+    (client_x, client_y): (f64, f64),
 ) -> Measurement {
     let pointer_id = if engine == Engine::WebKit {
         // WebKit's tap reports a primary pointer with a negative 32-bit id.
@@ -123,8 +146,6 @@ pub(crate) fn measure(
     } = viewport.checkbox;
     // PointerEvent's legacy mouse coordinates are truncated CSS pixels;
     // offset coordinates round relative to the floating point border box.
-    let client_x = (x + width / 2.0).trunc();
-    let client_y = (y + height / 2.0).trunc();
     let screen_x = (client_x + viewport.screen_origin_x.unwrap_or(0.0)).trunc();
     let screen_y = (client_y + viewport.screen_origin_y.unwrap_or(0.0)).trunc();
     let input = "[object HTMLInputElement]";
@@ -237,7 +258,7 @@ mod tests {
             screen_origin_y: Some(113.875),
             ..Browser::safari().solve.viewport
         };
-        let raw = json!(measure(&viewport, HTML, 123.0, Engine::Chromium));
+        let raw = json!(measure_at(&viewport, HTML, 123.0, Engine::Chromium, (93.0, 32.0)));
         assert_eq!(
             raw["sources"]["rect"],
             json!({"x":9, "y":20.5, "left":9, "top":20.5, "width":168.125, "height":24,
@@ -263,6 +284,10 @@ mod tests {
         assert_eq!(measurement.click_point().unwrap(), (93.0, 32.0));
         measurement.stamp(42.5).unwrap();
         assert_eq!(measurement.sources[&Source::Event]["timeStamp"], 42.5);
+
+        let randomized = measure(&viewport, HTML, 123.0, Engine::Chromium);
+        let (rx, ry) = randomized.click_point().unwrap();
+        assert!((9.0..=177.0).contains(&rx) && (20.0..=45.0).contains(&ry));
     }
 
     #[test]

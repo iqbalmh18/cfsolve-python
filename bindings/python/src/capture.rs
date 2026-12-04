@@ -177,12 +177,13 @@ fn load_or_generate_ca(ca_dir: Option<&Path>) -> anyhow::Result<cfsolve::capture
 
 /// Generates a validated `(profile_json, answers_json)` pair from a capture directory.
 #[pyfunction]
-#[pyo3(signature = (capture_dir, output_path=None, base_profile=None))]
+#[pyo3(signature = (capture_dir, output_path=None, base_profile=None, worker_fetch_rejected=None))]
 pub fn generate_profile(
     py: Python<'_>,
     capture_dir: PathBuf,
     output_path: Option<PathBuf>,
     base_profile: Option<&Bound<'_, PyAny>>,
+    worker_fetch_rejected: Option<bool>,
 ) -> PyResult<(String, String)> {
     let base: serde_json::Value = match base_profile {
         Some(obj) if obj.is_instance_of::<pyo3::types::PyString>() => {
@@ -208,7 +209,8 @@ pub fn generate_profile(
     };
     let (profile_json, answers_json) = py
         .detach(|| -> anyhow::Result<(String, String)> {
-            let generated = cfsolve::capture::generate_profile(&capture_dir, base)?;
+            let generated =
+                cfsolve::capture::generate_profile(&capture_dir, base, worker_fetch_rejected)?;
             if let Some(out) = output_path {
                 generated.write(&out)?;
             }

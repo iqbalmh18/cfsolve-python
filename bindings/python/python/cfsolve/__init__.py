@@ -40,9 +40,12 @@ def generate_profile(
     capture_dir: str | PathLike[str],
     output_path: str | PathLike[str] | None = None,
     base_profile: str | dict[str, Any] | None = None,
+    worker_fetch_rejected: bool | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build and validate a `(profile, answers)` pair from a capture directory."""
-    profile_json, answers_json = _generate_profile(capture_dir, output_path, base_profile)
+    profile_json, answers_json = _generate_profile(
+        capture_dir, output_path, base_profile, worker_fetch_rejected
+    )
     return json.loads(profile_json), json.loads(answers_json)
 
 

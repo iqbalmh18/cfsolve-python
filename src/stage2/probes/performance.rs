@@ -86,8 +86,15 @@ impl Measurement {
                 "startTime": start})
         };
         let chromium = engine == Engine::Chromium;
+        let nav_measured = navigation.measurement();
+        let nav_response_start = tenth((loaded - nav_measured.response).max(0.0));
         let mut entries = vec![json!({"entryType": "navigation", "name": navigation.url,
-            "type": "navigate", "startTime": 0, "duration": loaded})];
+            "type": "navigate", "startTime": 0, "duration": loaded,
+            "nextHopProtocol": NEXT_HOP_PROTOCOL,
+            "responseStart": nav_response_start,
+            "responseEnd": loaded,
+            "transferSize": nav_measured.transfer_size,
+            "workerStart": 0})];
         if chromium {
             // Chrome captures list the startup's long animation frame, then the first paints,
             // before the first POST goes out.

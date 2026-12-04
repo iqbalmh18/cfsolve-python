@@ -165,46 +165,72 @@ pub(crate) async fn collect(
 /// How long a tapping finger rests on the screen.
 const TAP_REST: Duration = Duration::from_millis(100);
 
-/// Moves a mouse pointer from the iframe corner to `target` over `delay`, as the pointer and
-/// mouse movement events report it.
+/// Moves a mouse pointer along a curved Bezier path from a randomized iframe edge entry to
+/// `target` over `delay`, as the pointer and mouse movement events report it.
 async fn move_pointer(
     clock: &PerformanceClock,
     delay: Duration,
     (target_x, target_y): (f64, f64),
 ) -> Vec<InputEvent> {
+    let mut entropy = [0u8; 8];
+    getrandom::fill(&mut entropy).expect("drawing pointer trajectory");
+    let unit = |idx: usize| -> f64 { f64::from(entropy[idx]) / 255.0 };
+
+    let start_x = (unit(0) * 8.0).trunc();
+    let start_y = (2.0 + unit(1) * 56.0).trunc();
+    let mid_x = (start_x + target_x) / 2.0 + (unit(2) - 0.5) * 28.0;
+    let mid_y = (start_y + target_y) / 2.0 + (unit(3) - 0.5) * 24.0;
+
     let mut input_events = vec![InputEvent {
         kind: "pointerover",
         time_stamp: clock.now(),
-        client_x: 0.0,
-        client_y: 0.0,
+        client_x: start_x,
+        client_y: start_y,
     }];
     let move_started = Instant::now();
-    let mut previous = (0.0, 0.0);
+    let mut previous = (start_x, start_y);
+    let mut step_idx = 0usize;
     loop {
         let elapsed = move_started.elapsed();
-        let progress = if delay.is_zero() {
+        let raw = if delay.is_zero() {
             1.0
         } else {
             (elapsed.as_secs_f64() / delay.as_secs_f64()).min(1.0)
         };
-        let client_x = (target_x * progress).trunc();
-        let client_y = (target_y * progress).trunc();
-        if (client_x, client_y) != previous {
-            let time_stamp = clock.now();
-            for kind in ["pointermove", "mousemove"] {
-                input_events.push(InputEvent {
-                    kind,
-                    time_stamp,
-                    client_x,
-                    client_y,
-                });
+        // Ease-out quadratic curve for natural deceleration near the target.
+        let t = 1.0 - (1.0 - raw) * (1.0 - raw);
+        let inv = 1.0 - t;
+        let client_x = (inv * inv * start_x + 2.0 * inv * t * mid_x + t * t * target_x)
+            .clamp(0.0, 299.0)
+            .trunc();
+        let client_y = (inv * inv * start_y + 2.0 * inv * t * mid_y + t * t * target_y)
+            .clamp(0.0, 64.0)
+            .trunc();
+        if (client_x, client_y) != previous || raw >= 1.0 {
+            let (fx, fy) = if raw >= 1.0 {
+                (target_x, target_y)
+            } else {
+                (client_x, client_y)
+            };
+            if (fx, fy) != previous {
+                let time_stamp = clock.now();
+                for kind in ["pointermove", "mousemove"] {
+                    input_events.push(InputEvent {
+                        kind,
+                        time_stamp,
+                        client_x: fx,
+                        client_y: fy,
+                    });
+                }
+                previous = (fx, fy);
             }
-            previous = (client_x, client_y);
         }
-        if progress >= 1.0 {
+        if raw >= 1.0 {
             break;
         }
-        time::sleep((delay - elapsed).min(Duration::from_millis(16))).await;
+        let jitter_ms = 12 + u64::from(entropy[4 + (step_idx % 4)] % 9);
+        step_idx += 1;
+        time::sleep((delay - elapsed).min(Duration::from_millis(jitter_ms))).await;
     }
     input_events
 }
@@ -302,5 +328,16 @@ mod tests {
                 .iter()
                 .all(|event| (event.client_x, event.client_y) == (107.0, 32.0))
         );
+    }
+
+    #[tokio::test]
+    async fn pointer_move_reaches_target_with_valid_events() {
+        let clock = PerformanceClock::started_now(Resolution::Chromium);
+        let events = move_pointer(&clock, Duration::from_millis(60), (93.0, 32.0)).await;
+        assert_eq!(events.first().map(|e| e.kind), Some("pointerover"));
+        let last = events.last().expect("at least one move event");
+        assert_eq!((last.client_x, last.client_y), (93.0, 32.0));
+        assert!(events.iter().any(|e| e.kind == "pointermove"));
+        assert!(events.iter().any(|e| e.kind == "mousemove"));
     }
 }

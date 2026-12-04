@@ -301,7 +301,7 @@ asyncio.run(main())
 | Symbol | Description | Return Type |
 | --- | --- | --- |
 | `CaptureProxy.start(out_dir, sites=None, listen="127.0.0.1:0", ca_dir=None, upstream_proxy=None, base_profile=None)` | Start a local MITM capture proxy (`address`, `out_dir`, `ca_pem`, `stop()`, `async with`). | `Future[CaptureProxy]` |
-| `generate_profile(capture_dir, output_path=None, base_profile=None)` | Build and validate `(profile, answers)` from a capture directory; optionally write `<stem>.json` and `<stem>/answers.json`. | `tuple[dict, dict]` |
+| `generate_profile(capture_dir, output_path=None, base_profile=None, worker_fetch_rejected=None)` | Build and validate `(profile, answers)` from a capture directory; optionally write `<stem>.json` and `<stem>/answers.json` or override `worker_fetch_rejected`. | `tuple[dict, dict]` |
 
 ### Data & Configuration Types
 

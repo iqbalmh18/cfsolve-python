@@ -54,7 +54,9 @@ pub(super) fn names(
     ]);
     let value_stores = stores.iter().filter(|store| object(store) == Some(values));
     for store in value_stores {
-        let role = value_role(index, store)?;
+        let Some(role) = value_role(index, store) else {
+            continue;
+        };
         if *names.entry(store.key.clone()).or_insert(role) != role {
             return None;
         }
