@@ -194,7 +194,10 @@ impl Reported {
         let Some(counter) = payload.get(&plan.counter).and_then(JsValue::as_u64) else {
             return Ok(());
         };
-        let Some(record) = payload.get(&counter.to_string()).and_then(JsValue::as_object) else {
+        let Some(record) = payload
+            .get(&counter.to_string())
+            .and_then(JsValue::as_object)
+        else {
             return Ok(());
         };
         let Some(click_obj) = record.get(&plan.click.output).and_then(JsValue::as_object) else {
@@ -360,7 +363,9 @@ impl Reported {
                         .rewrite_to_reference(probe.position(), &mut observed);
                     let mut conn = JsObject::new();
                     for (output_name, prop_name) in &fields.properties {
-                        if let Some(value) = observed.get(output_name).or_else(|| record.get(output_name))
+                        if let Some(value) = observed
+                            .get(output_name)
+                            .or_else(|| record.get(output_name))
                             && !value.is_null()
                         {
                             conn.insert(prop_name.clone(), value.clone());
@@ -643,8 +648,7 @@ impl GeneratedProfile {
         if let Some(dir) = answers_path.parent()
             && !dir.as_os_str().is_empty()
         {
-            fs::create_dir_all(dir)
-                .with_context(|| format!("creating {}", dir.display()))?;
+            fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         fs::write(&answers_path, serde_json::to_vec_pretty(&self.answers)?)
             .with_context(|| format!("writing {}", answers_path.display()))?;

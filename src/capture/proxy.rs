@@ -157,7 +157,9 @@ impl CaptureProxy {
         };
         if stop == Stop::Asked {
             if allow_ctrl_c_skip {
-                eprintln!("shutting down; finishing the session extractions (Ctrl-C again to skip)");
+                eprintln!(
+                    "shutting down; finishing the session extractions (Ctrl-C again to skip)"
+                );
                 tokio::select! {
                     () = proxy.sessions.finish_extractions() => {}
                     _ = shutdown_requested() => eprintln!("skipped the unfinished extractions"),

@@ -109,8 +109,12 @@ pub(crate) fn measure(
 ) -> Measurement {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("drawing click offsets");
-    let u = 0.25 + (f64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap())) / f64::from(u32::MAX)) * 0.5;
-    let v = 0.25 + (f64::from(u32::from_le_bytes(bytes[4..].try_into().unwrap())) / f64::from(u32::MAX)) * 0.5;
+    let u = 0.25
+        + (f64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap())) / f64::from(u32::MAX))
+            * 0.5;
+    let v = 0.25
+        + (f64::from(u32::from_le_bytes(bytes[4..].try_into().unwrap())) / f64::from(u32::MAX))
+            * 0.5;
     let Rect {
         x,
         y,
@@ -258,7 +262,13 @@ mod tests {
             screen_origin_y: Some(113.875),
             ..Browser::safari().solve.viewport
         };
-        let raw = json!(measure_at(&viewport, HTML, 123.0, Engine::Chromium, (93.0, 32.0)));
+        let raw = json!(measure_at(
+            &viewport,
+            HTML,
+            123.0,
+            Engine::Chromium,
+            (93.0, 32.0)
+        ));
         assert_eq!(
             raw["sources"]["rect"],
             json!({"x":9, "y":20.5, "left":9, "top":20.5, "width":168.125, "height":24,
