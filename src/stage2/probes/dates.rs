@@ -21,10 +21,23 @@ pub struct Fields {
 
 impl Fields {
     /// Collects date-parsing results for the current time in the host time zone, using
-    /// `engine`'s rules.
+    /// `engine`'s rules. Falls back to UTC if the host time zone is unavailable.
     pub fn collect(&self, engine: Engine) -> Result<JsObject> {
-        let name = iana_time_zone::get_timezone().context("reading the host IANA time zone")?;
-        self.collect_in(&Local, &name, Utc::now(), engine)
+        self.collect_for_host(iana_time_zone::get_timezone().ok(), Utc::now(), engine)
+    }
+
+    fn collect_for_host(
+        &self,
+        name: Option<String>,
+        now: DateTime<Utc>,
+        engine: Engine,
+    ) -> Result<JsObject> {
+        match name {
+            Some(name) => self.collect_in(&Local, &name, now, engine),
+            // Minimal serverless images may have neither /etc/localtime nor /etc/timezone.
+            // Use UTC for both the reported zone and every date calculation in that case.
+            None => self.collect_in(&Utc, "UTC", now, engine),
+        }
     }
 
     /// Collects dates in `zone` at `now`, reporting the zone as `name`.
@@ -126,11 +139,24 @@ mod tests {
     }
 
     #[test]
+    fn missing_host_timezone_uses_consistent_utc_dates() {
+        let now = DateTime::from_timestamp_millis(1791160488831).unwrap();
+        for engine in [Engine::Chromium, Engine::WebKit] {
+            let result = fields().collect_for_host(None, now, engine).unwrap();
+            assert_eq!(
+                JsValue::Object(result),
+                json!({"legacy":0, "old":0, "winter":0, (reference::DATES_TODAY):0,
+                    (reference::DATES_OFFSET):0, (reference::DATES_ZONE):"UTC"})
+            );
+        }
+    }
+
+    #[test]
     fn historical_offsets_keep_their_sign_in_the_host_zone() {
         let now = DateTime::from_timestamp_millis(1791160488831).unwrap();
-        let name = iana_time_zone::get_timezone().unwrap();
+        let name = iana_time_zone::get_timezone().ok();
         let result = fields()
-            .collect_in(&Local, &name, now, Engine::Chromium)
+            .collect_for_host(name, now, Engine::Chromium)
             .unwrap();
         assert_eq!(result["legacy"], 0);
         // The fixed values hold in New York; other hosts still run the arithmetic.
